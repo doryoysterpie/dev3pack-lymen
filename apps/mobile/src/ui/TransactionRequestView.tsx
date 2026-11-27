@@ -25,6 +25,7 @@ import {
   signAndSend,
   type WalletSession,
 } from "../wallet/mwa.ts";
+import { ReportPanel } from "../report/ReportPanel.tsx";
 import { CardView } from "./CardView.tsx";
 
 type Step =
@@ -60,12 +61,16 @@ const endpoint: RpcEndpoint = { url: SOLANA_RPC_URL, fetch: appFetch };
 export function TransactionRequestView({
   link,
   intro,
+  qrText,
 }: {
   readonly link: string;
   readonly intro: CardText;
+  /** The scanned QR text, for a report (E-10). */
+  readonly qrText: string;
 }) {
   const [step, setStep] = useState<Step>({ kind: "start" });
   const [shownFor, setShownFor] = useState<string | null>(null);
+  const [declined, setDeclined] = useState(false);
   const host = linkHost(link);
 
   const fetchAndCheck = async () => {
@@ -85,6 +90,7 @@ export function TransactionRequestView({
         session.address,
       );
       setShownFor(null);
+      setDeclined(false);
       setStep({ kind: "card", session, result, message: response.message });
     } catch (error) {
       setStep({ kind: "error", message: stoppedReason(error) });
@@ -138,11 +144,20 @@ export function TransactionRequestView({
           >
             <CardView card={card} />
           </View>
-          {signable ? (
+          {signable && !declined ? (
             <Button
               title="Sign with your wallet"
               disabled={!signingAllowed(result, shownFor)}
               onPress={() => void sign(session, result)}
+            />
+          ) : null}
+          {result.kind === "ready" ? (
+            <ReportPanel
+              qrText={qrText}
+              link={link}
+              result={result}
+              user={session.address}
+              onDecline={() => setDeclined(true)}
             />
           ) : null}
         </View>
