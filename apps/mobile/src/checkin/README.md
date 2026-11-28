@@ -37,6 +37,7 @@ Set both when building the app. Expo inlines them into the bundle, so neither ma
   - the backend test's 15 QRs whose payload is re-spelled in non-canonical base64url, each signed by the organizer key, and an empty payload, are refused as `malformed` before the signature, as E-03's verifier at e1ee9b3 refuses them;
   - a key off the allowlist gives `signer_not_allowlisted`;
   - the backend test's QR whose signed payload names its session twice, matched by a pinned SHA-256, gives `invalid_payload`;
+  - in-tree parity: the same set of canonical QRs, re-spelled payloads (padding-bit and incomplete-group spellings across mod-3 classes, unsigned and organizer-signed), re-spelled signers and signatures, empty segments, single-character mutations and clock boundaries runs through both `services/api/src/station-qr.ts` and `apps/mobile/src/checkin/station-qr.ts` and gives identical answers;
   - a verifier that throws gives `verify_failed`, which the flow reports as a QR the app could not check.
 - `ed25519.test.ts`: the device refuses the 12 speccheck vectors, the eight small-order points as key or as R (noble alone accepts each as R), and a mixed-order key whose signature Node's OpenSSL accepts; on honest keys it agrees with OpenSSL on the RFC 8032 vectors, on the fixture QRs and on 200 random signatures, valid and altered.
 - `mwa-signer.test.ts`: with a fake wallet that returns the message followed by its signature, as the MWA fake wallet does:

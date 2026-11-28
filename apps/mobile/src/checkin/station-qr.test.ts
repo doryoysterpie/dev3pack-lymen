@@ -11,6 +11,13 @@ import {
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import {
+  issueStationQr,
+  stationAllowlist,
+  verifyStationQr,
+  type StationSigner,
+} from "../../../../services/api/src/station-qr.ts";
+import { ed25519Verify } from "./ed25519.ts";
 import { verifyStationQrOnDevice, type Ed25519Verify } from "./station-qr.ts";
 
 const FIXTURE = JSON.parse(
@@ -261,5 +268,193 @@ test("with no usable clock the device fails closed, as E-03 does: missing, NaN o
     Number.NEGATIVE_INFINITY,
   ]) {
     assert.equal(verdict(nowMs), "invalid_clock", String(nowMs));
+  }
+});
+
+test("in-tree parity: backend verifyStationQr and app verifyStationQrOnDevice give identical answers across canonical and re-spelled payloads", () => {
+  const organizerKey: StationSigner = {
+    publicKey: Buffer.from(
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "hex",
+    ),
+    privateKey: createPrivateKey({
+      key: Buffer.concat([
+        Buffer.from("302e020100300506032b657004220420", "hex"),
+        Buffer.from(
+          "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+          "hex",
+        ),
+      ]),
+      format: "der",
+      type: "pkcs8",
+    }),
+  };
+  const allowlist = stationAllowlist([organizerKey.publicKey]);
+  const b64Alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const editAlphabet = `${b64Alphabet}.`;
+
+  const signRaw = (payloadSegment: string): string => {
+    const message = `limen:station:v1.${payloadSegment}`;
+    const sig = sign(
+      null,
+      Buffer.from(message, "ascii"),
+      organizerKey.privateKey,
+    ).toString("base64url");
+    return `${message}.${FIXTURE.organizer_signer_id}.${sig}`;
+  };
+  const signJson = (json: string): string =>
+    signRaw(Buffer.from(json, "utf8").toString("base64url"));
+
+  // Canonical QRs covering all three payload byte-length mod-3 classes, cut-short windows,
+  // stranger/tampered fixtures, repeated keys, invalid fields and non-station strings.
+  const canonicalIssued = ["day-2", "day-22", "day-222"].map(
+    (session) =>
+      issueStationQr({
+        station: "st-front",
+        session,
+        now: T,
+        signer: organizerKey,
+        nonce: FIXTURE.nonce,
+      }).text,
+  );
+
+  const qrs: string[] = [
+    ...canonicalIssued,
+    FIXTURE.valid,
+    FIXTURE.stranger,
+    FIXTURE.tampered,
+    FIXTURE.cut_short,
+    FIXTURE.cut_at_end,
+    ...respelledPayloadQrs(),
+    signJson(
+      '{"station":"st-front","session":"day-2","session":"day-3","nonce":"AAECAwQFBgcICQoLDA0ODw","issued_at":1795000000,"expires_at":1795000060}',
+    ),
+    signJson("{not json"),
+    signJson(
+      `{"station":"st-front","session":"day-2","nonce":"${FIXTURE.nonce}","issued_at":${T},"expires_at":${T + 3600}}`,
+    ),
+    signJson(
+      `{"station":"st-front","session":"day-2","nonce":"AAECAwQFBgcICQoLDA0ODx","issued_at":${T},"expires_at":${T + 60}}`,
+    ),
+    "https://example.com/",
+    "limen:station:v2.a.b.c",
+    `${FIXTURE.valid}.extra`,
+    `${FIXTURE.valid}${"A".repeat(1024)}`,
+  ];
+
+  // Re-spelled payloads (both padding-bit and incomplete-group spellings across mod-3 classes,
+  // both with original signature and re-signed by the organizer), re-spelled signers/signatures,
+  // and each segment empty.
+  for (const baseQr of canonicalIssued) {
+    const [head, payload, signer, signature] = baseQr.split(".") as [
+      string,
+      string,
+      string,
+      string,
+    ];
+    const payloadBytes = Buffer.from(payload, "base64url");
+    for (const candidate of [
+      ...[...b64Alphabet].map((c) => payload + c),
+      ...[...b64Alphabet].map((c) => payload.slice(0, -1) + c),
+    ]) {
+      if (
+        candidate === payload ||
+        !Buffer.from(candidate, "base64url").equals(payloadBytes)
+      ) {
+        continue;
+      }
+      qrs.push([head, candidate, signer, signature].join("."));
+      qrs.push(signRaw(candidate));
+    }
+
+    for (const [idx, seg] of [
+      [2, signer],
+      [3, signature],
+    ] as const) {
+      const segBytes = Buffer.from(seg, "base64url");
+      for (const c of b64Alphabet) {
+        const variant = seg.slice(0, -1) + c;
+        if (
+          variant === seg ||
+          !Buffer.from(variant, "base64url").equals(segBytes)
+        ) {
+          continue;
+        }
+        const parts = [head, payload, signer, signature];
+        parts[idx] = variant;
+        qrs.push(parts.join("."));
+      }
+    }
+
+    for (let idx = 0; idx < 4; idx++) {
+      const parts = [head, payload, signer, signature];
+      parts[idx] = "";
+      qrs.push(parts.join("."));
+    }
+  }
+
+  const singleCharMutations: string[] = [];
+  // Every single-character mutation of FIXTURE.valid across base64url + dot.
+  for (let i = 0; i < FIXTURE.valid.length; i++) {
+    for (const c of editAlphabet) {
+      if (FIXTURE.valid[i] === c) continue;
+      singleCharMutations.push(
+        FIXTURE.valid.slice(0, i) + c + FIXTURE.valid.slice(i + 1),
+      );
+    }
+  }
+
+  assert.ok(
+    qrs.length + singleCharMutations.length > 18_000,
+    `expected >18k QR spellings, got ${qrs.length + singleCharMutations.length}`,
+  );
+
+  const atMs = (T + 10) * 1000;
+  for (const qr of qrs) {
+    const backend = verifyStationQr(qr, { allowlist, nowMs: atMs });
+    const device = verifyStationQrOnDevice(qr, {
+      allowlist,
+      nowMs: atMs,
+      verify: ed25519Verify,
+    });
+    assert.deepEqual(device, backend, qr);
+  }
+  for (const qr of singleCharMutations) {
+    const backend = verifyStationQr(qr, { allowlist, nowMs: atMs });
+    const device = verifyStationQrOnDevice(qr, {
+      allowlist,
+      nowMs: atMs,
+      verify: nodeVerify,
+    });
+    assert.deepEqual(device, backend, qr);
+  }
+
+  // Time boundaries and unusable clocks on canonical QRs also agree identically.
+  for (const qr of [FIXTURE.valid, FIXTURE.cut_short, FIXTURE.cut_at_end]) {
+    for (const nowMs of [
+      (T - 6) * 1000,
+      (T - 5) * 1000,
+      T * 1000,
+      (T + 30) * 1000 - 1,
+      (T + 30) * 1000,
+      (T + 59) * 1000 - 1,
+      (T + 59) * 1000,
+      (T + 60) * 1000,
+      (T + 60) * 1000 + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      assert.deepEqual(
+        verifyStationQrOnDevice(qr, {
+          allowlist,
+          nowMs,
+          verify: ed25519Verify,
+        }),
+        verifyStationQr(qr, { allowlist, nowMs }),
+        `${qr.slice(0, 32)} @ ${String(nowMs)}`,
+      );
+    }
   }
 });
