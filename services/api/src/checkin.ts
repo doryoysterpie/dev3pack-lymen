@@ -522,11 +522,12 @@ interface Reservation {
  * read first (passMintState): a pass the wallet holds is recorded as done without minting; a pass
  * issued at the address, an initialized Token-2022 mint, that the wallet does not hold is
  * recorded revoked and answered 409, never minted again; and any other account there, one limen
- * did not make, answers 502 mint_address_occupied and stays pending. An empty address, or one
- * that holds only lamports anyone could have sent, is minted to. Any failure leaves the
- * reservation pending, never deleted, and answers 502; the next request for this check-in reads
- * the chain again. When two requests both reach completion, only the one that moves the row from
- * pending to done answers 201.
+ * did not make, answers 502 mint_address_occupied without changing the row. An empty address, or
+ * one that holds only lamports anyone could have sent, is minted to. Any failure never deletes the
+ * reservation and answers 502: the row may be done (when a concurrent request won) or pending, and
+ * the operator reads the row first. While the row stays pending, the next request for this
+ * check-in reads the chain again. When two requests both reach completion, only the one that moves
+ * the row from pending to done answers 201.
  */
 async function completePass(
   deps: CheckinDeps,
@@ -570,7 +571,7 @@ async function completePass(
           .run(reservation.id);
         return refuse(409, "pass_revoked");
       }
-      // An account limen did not make: the row stays pending, for an operator.
+      // An account limen did not make: leave the row unchanged, for an operator.
       if (state === "occupied") return refuse(502, "mint_address_occupied");
     }
     const { signature } = await deps.minter.mint(wallet, seed, {

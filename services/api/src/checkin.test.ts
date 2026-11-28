@@ -2051,3 +2051,103 @@ test("the check-in section of services/api/README.md states ruling 25a word for 
     "ruling 25a paragraph must appear word for word in Check-in (E-05)",
   );
 });
+
+test("after a 502, the row may be pending or done when a concurrent request won, and checkin.ts and README.md say so and tell the operator to read the row", async () => {
+  // Single failing mint: 502 leaves the row pending.
+  const single = setup();
+  const singleMint = passAddress("day-2", "LMN-0001");
+  const failingDeps = {
+    ...single.deps,
+    minter: {
+      async mint(): Promise<never> {
+        throw new Error("rpc down");
+      },
+      async state(): Promise<"absent"> {
+        return "absent";
+      },
+    },
+  };
+  assert.deepEqual(
+    await checkInAt(failingDeps, request(single.alice, "LMN-0001"), T + 5),
+    {
+      status: 502,
+      body: { error: "mint_failed" },
+    },
+  );
+  assert.deepEqual(mintRows(single.db), [
+    { mint: singleMint, mint_status: "pending" },
+  ]);
+
+  // Racing requests where the winner completes before the loser's mint throws MintAddressOccupied:
+  // the loser gets 502 mint_address_occupied while the row is done.
+  const raced = setup();
+  let calls = 0;
+  let winnerDone!: () => void;
+  const waitForWinner = new Promise<void>((resolve) => {
+    winnerDone = resolve;
+  });
+  const racingDeps = {
+    ...raced.deps,
+    minter: {
+      async mint(
+        wallet: string,
+        seed: Uint8Array,
+        details: {
+          readonly station: string;
+          readonly session: string;
+          readonly checkedInAt: number;
+        },
+      ) {
+        calls += 1;
+        if (calls === 1) {
+          const out = await raced.minting.minter.mint(wallet, seed, details);
+          setImmediate(() => winnerDone());
+          return out;
+        }
+        await waitForWinner;
+        throw new MintAddressOccupied(singleMint);
+      },
+      async state() {
+        return "absent" as const;
+      },
+    },
+  };
+  const body = request(raced.alice, "LMN-0001");
+  const answers = await Promise.all([
+    checkInAt(racingDeps, body, T + 5),
+    checkInAt(racingDeps, body, T + 5),
+  ]);
+  assert.deepEqual(answers.map((a) => a.status).sort(), [201, 502]);
+  assert.deepEqual(answers.find((a) => a.status === 502)?.body, {
+    error: "mint_address_occupied",
+  });
+  assert.deepEqual(mintRows(raced.db), [
+    { mint: singleMint, mint_status: "done" },
+  ]);
+
+  const source = readFileSync(new URL("./checkin.ts", import.meta.url), "utf8");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  assert.doesNotMatch(
+    source,
+    /Any failure leaves\s*\*\s*the reservation pending/,
+  );
+  assert.doesNotMatch(
+    readme,
+    /If the mint fails, or lands but is not recorded, the reservation stays pending/,
+  );
+  for (const [label, text] of [
+    ["checkin.ts", source],
+    ["services/api/README.md", readme],
+  ] as const) {
+    assert.match(
+      text,
+      /502[\s\S]{0,240}\b(?:done\b[\s\S]{0,80}\bpending|pending\b[\s\S]{0,80}\bdone)\b/,
+      `${label} states the row may be done or pending after a 502`,
+    );
+    assert.match(
+      text,
+      /operator reads the row/,
+      `${label} states that the operator reads the row`,
+    );
+  }
+});
