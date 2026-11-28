@@ -56,6 +56,13 @@ export const CHECKIN_MESSAGES: Readonly<Record<string, string>> = {
     "An account is already at this pass's mint address. Try again, or ask an organizer to check it.",
   check_in_unavailable: "Check-in is not available on this server yet.",
   invalid_request: "The server refused the request the app sent.",
+  invalid_wallet: "The wallet address is not a valid Solana address.",
+  unsupported_media_type:
+    "The server refused the check-in request's content type.",
+  body_too_large: "The check-in request was larger than the server accepts.",
+  invalid_json: "The server could not parse the check-in request as JSON.",
+  method_not_allowed: "The server refused the HTTP method used for check-in.",
+  internal: "The check-in server hit an internal error. Try again.",
   unreachable: "The check-in server cannot be reached.",
 };
 

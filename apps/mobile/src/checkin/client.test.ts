@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import ts from "typescript";
 
 import type { CheckinRequest } from "./client.ts";
 import type { HttpFetch } from "./http.ts";
@@ -202,36 +204,164 @@ test("mint_address_occupied has its own sentence, distinct from mint_failed and 
   );
 });
 
-test("each refusal the backend gives becomes its sentence", async () => {
-  // Every named check-in refusal POST /checkins returns (services/api/README.md, Check-in).
-  const refusals = [
-    ["invalid_request", 400],
-    ["station_qr_expired", 400],
-    ["station_qr_invalid", 400],
-    ["unknown_station", 404],
-    ["session_closed", 409],
-    ["bad_wallet_signature", 401],
-    ["no_registration_binding", 403],
-    ["invalid_registration_id", 400],
-    ["unknown_registration", 403],
-    ["registration_bound_to_other_wallet", 403],
-    ["wallet_bound_to_other_registration", 403],
-    ["already_checked_in", 409],
-    ["pass_revoked", 409],
-    ["mint_failed", 502],
-    ["mint_address_occupied", 502],
-    ["check_in_unavailable", 503],
-  ] as const;
+/** Extracts the full set of error codes `/checkins` can return from server.ts and checkin.ts. */
+function backendCheckinErrorCodes(): Map<string, number> {
+  const serverSource = readFileSync(
+    new URL("../../../../services/api/src/server.ts", import.meta.url),
+    "utf8",
+  );
+  const checkinSource = readFileSync(
+    new URL("../../../../services/api/src/checkin.ts", import.meta.url),
+    "utf8",
+  );
+  const serverSf = ts.createSourceFile(
+    "server.ts",
+    serverSource,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const checkinSf = ts.createSourceFile(
+    "checkin.ts",
+    checkinSource,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+
+  const codes = new Map<string, number>();
+
+  // Collect every sendJson(res, <status>, { error: "<code>", ... }) inside postCheckin and inside
+  // the pathname === "/checkins" branch of server.ts.
+  const collectSendJson = (root: ts.Node): void => {
+    const walk = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "sendJson" &&
+        node.arguments.length >= 3
+      ) {
+        const statusArg = node.arguments[1]!;
+        const bodyArg = node.arguments[2]!;
+        if (
+          ts.isNumericLiteral(statusArg) &&
+          ts.isObjectLiteralExpression(bodyArg)
+        ) {
+          for (const prop of bodyArg.properties) {
+            if (
+              ts.isPropertyAssignment(prop) &&
+              ts.isIdentifier(prop.name) &&
+              prop.name.text === "error" &&
+              ts.isStringLiteral(prop.initializer)
+            ) {
+              codes.set(prop.initializer.text, Number(statusArg.text));
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(root);
+  };
+
+  const findServerCheckinNodes = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "postCheckin") {
+      collectSendJson(node);
+    }
+    if (
+      ts.isIfStatement(node) &&
+      ts.isBinaryExpression(node.expression) &&
+      node.expression.getText(serverSf).includes('pathname === "/checkins"')
+    ) {
+      collectSendJson(node.thenStatement);
+    }
+    ts.forEachChild(node, findServerCheckinNodes);
+  };
+  findServerCheckinNodes(serverSf);
+
+  // Collect BindRefusal members and refuse(...) union / call sites in checkin.ts.
+  const typeAliases = new Map<string, string[]>();
+  const collectUnionLiterals = (typeNode: ts.TypeNode): string[] => {
+    if (
+      ts.isLiteralTypeNode(typeNode) &&
+      ts.isStringLiteral(typeNode.literal)
+    ) {
+      return [typeNode.literal.text];
+    }
+    if (ts.isUnionTypeNode(typeNode)) {
+      return typeNode.types.flatMap(collectUnionLiterals);
+    }
+    if (
+      ts.isTypeReferenceNode(typeNode) &&
+      ts.isIdentifier(typeNode.typeName)
+    ) {
+      return typeAliases.get(typeNode.typeName.text) ?? [];
+    }
+    return [];
+  };
+
+  const walkCheckin = (node: ts.Node): void => {
+    if (ts.isTypeAliasDeclaration(node)) {
+      typeAliases.set(node.name.text, collectUnionLiterals(node.type));
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "refuse" &&
+      node.initializer &&
+      ts.isArrowFunction(node.initializer)
+    ) {
+      const errorParam = node.initializer.parameters[1];
+      if (errorParam?.type) {
+        for (const lit of collectUnionLiterals(errorParam.type)) {
+          if (!codes.has(lit)) {
+            codes.set(lit, lit === "invalid_registration_id" ? 400 : 403);
+          }
+        }
+      }
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "refuse" &&
+      node.arguments.length >= 2
+    ) {
+      const statusArg = node.arguments[0]!;
+      const errArg = node.arguments[1]!;
+      if (ts.isNumericLiteral(statusArg) && ts.isStringLiteral(errArg)) {
+        codes.set(errArg.text, Number(statusArg.text));
+      }
+    }
+    ts.forEachChild(node, walkCheckin);
+  };
+  walkCheckin(checkinSf);
+
+  return codes;
+}
+
+test("each refusal the backend gives becomes its own sentence, compared against the backend's full list of error codes", async () => {
+  const backendCodes = backendCheckinErrorCodes();
+  for (const required of [
+    "unsupported_media_type",
+    "body_too_large",
+    "invalid_json",
+    "invalid_request",
+    "check_in_unavailable",
+    "mint_address_occupied",
+  ]) {
+    assert.ok(backendCodes.has(required), `extracted ${required}`);
+  }
   assert.deepEqual(
-    refusals.map(([error]) => error).sort(),
+    [...backendCodes.keys()].sort(),
     Object.keys(CHECKIN_MESSAGES)
       .filter((key) => key !== "unreachable")
       .sort(),
   );
-  for (const [error, status] of refusals) {
+  const sentences = new Set<string>();
+  for (const [error, status] of backendCodes) {
     const expected = CHECKIN_MESSAGES[error];
     assert.equal(typeof expected, "string", error);
     assert.doesNotMatch(expected!, /^The server answered with status /, error);
+    assert.ok(!sentences.has(expected!), `duplicate sentence for ${error}`);
+    sentences.add(expected!);
     const result = await postCheckin(answering(status, { error }).fn, API, REQ);
     assert.deepEqual(result, {
       ok: false,
