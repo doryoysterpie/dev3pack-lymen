@@ -468,7 +468,14 @@ test("the API URL must be https://, except http:// on localhost, 127.0.0.1 and 1
     "http://localhost@evil.test:8787",
     "https://user:pass@api.example.test",
     "https://api.example.test?next=1",
+    "https://api.example.test?",
+    "https://api.example.test/?",
     "https://api.example.test#frag",
+    "https://api.example.test#",
+    "https://api.example.test/#",
+    "https://api.example.test?#",
+    "http://127.0.0.1:8787?",
+    "http://127.0.0.1:8787#",
     "https://api.example.test\\@evil.test",
   ]) {
     assert.equal(parseApiUrl(bad), null, String(bad));

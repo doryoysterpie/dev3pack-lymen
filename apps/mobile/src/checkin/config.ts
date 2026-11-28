@@ -25,7 +25,7 @@ const DEV_HTTP_HOSTS: ReadonlySet<string> = new Set([
  */
 export function parseApiUrl(value: string | undefined): string | null {
   const text = value?.trim() ?? "";
-  if (!/^https?:\/\/[^\s\\]+$/i.test(text)) return null;
+  if (!/^https?:\/\/[^\s\\?#]+$/i.test(text)) return null;
   let url: URL;
   try {
     url = new URL(text);
