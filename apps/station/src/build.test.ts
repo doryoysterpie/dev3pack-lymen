@@ -2,11 +2,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -176,36 +179,33 @@ test("the build passes Vite PATH and NODE_ENV (plus NODE_V8_COVERAGE when Node p
   }
 });
 
-test("the station build is documented as node apps/station/build.ts, not an npm script, and under NODE_DEBUG=child_process prints neither an exported secret nor any spawn option holding it", () => {
-  const root = fileURLToPath(new URL("../../..", import.meta.url));
-  const stationReadme = readFileSync(join(APP, "README.md"), "utf8");
-  const documented = /## Run[\s\S]*?```bash\n([^\n]+)\n```/
-    .exec(stationReadme)?.[1]
-    ?.trim();
-  assert.ok(
-    documented !== undefined,
-    "apps/station/README.md documents a build command",
-  );
-
+function runDocumentedBuildUnderDebug(root: string, documented: string): void {
   const secret = "station-build-shell-secret-0123456789abcdef";
   const rpcSecret =
     "https://rpc.devnet.example/?api-key=build-rpc-secret-987654";
-  const hadDist = existsSync(join(APP, "dist"));
-  try {
-    for (const debug of ["child_process", "*"]) {
-      const command: string = documented;
-      const r = spawnSync("sh", ["-c", command], {
-        cwd: root,
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH ?? "",
-          STATION_DISPLAY_TOKEN: secret,
-          SOLANA_RPC_URL: rpcSecret,
-          NODE_DEBUG: debug,
+  for (const debug of ["child_process", "*"]) {
+    const outDir = mkdtempSync(join(tmpdir(), "limen-station-build-"));
+    try {
+      const r = spawnSync(
+        "sh",
+        ["-c", `${documented} --outDir "$1"`, "sh", outDir],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "",
+            STATION_DISPLAY_TOKEN: secret,
+            SOLANA_RPC_URL: rpcSecret,
+            NODE_DEBUG: debug,
+          },
+          timeout: 120_000,
         },
-        timeout: 120_000,
-      });
+      );
       assert.equal(r.status, 0, r.stderr.slice(-600));
+      assert.ok(
+        existsSync(join(outDir, "index.html")),
+        "the documented build wrote index.html to the temporary outDir",
+      );
       assert.match(
         r.stderr,
         /CHILD_PROCESS/,
@@ -223,10 +223,24 @@ test("the station build is documented as node apps/station/build.ts, not an npm 
           `NODE_DEBUG=${debug} leaked ${forbidden.startsWith("http") || forbidden.includes("secret") ? "secret value" : forbidden} in output`,
         );
       }
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
     }
-  } finally {
-    if (!hadDist) rmSync(join(APP, "dist"), { recursive: true, force: true });
   }
+}
+
+test("the station build is documented as node apps/station/build.ts, not an npm script, and under NODE_DEBUG=child_process prints neither an exported secret nor any spawn option holding it", () => {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  const stationReadme = readFileSync(join(APP, "README.md"), "utf8");
+  const documented = /## Run[\s\S]*?```bash\n([^\n]+)\n```/
+    .exec(stationReadme)?.[1]
+    ?.trim();
+  assert.ok(
+    documented !== undefined,
+    "apps/station/README.md documents a build command",
+  );
+
+  runDocumentedBuildUnderDebug(root, documented);
 
   assert.equal(documented, "node apps/station/build.ts");
   const apiReadme = readFileSync(
@@ -302,5 +316,52 @@ test("the Vite child receives PATH and NODE_ENV=production, plus NODE_V8_COVERAG
       /`?PATH`? and `?NODE_ENV`? alone/,
       `${rel} no longer says PATH and NODE_ENV alone`,
     );
+  }
+});
+
+test("the documented build check runs against a temporary output directory so an existing apps/station/dist is left untouched", () => {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  const stationReadme = readFileSync(join(APP, "README.md"), "utf8");
+  const documented = /## Run[\s\S]*?```bash\n([^\n]+)\n```/
+    .exec(stationReadme)?.[1]
+    ?.trim();
+  assert.ok(documented !== undefined);
+
+  const distDir = join(APP, "dist");
+  const hadRealDist = existsSync(distDir);
+  const backupRoot = hadRealDist
+    ? mkdtempSync(join(tmpdir(), "limen-station-dist-backup-"))
+    : null;
+  try {
+    if (backupRoot !== null) {
+      cpSync(distDir, join(backupRoot, "dist"), { recursive: true });
+      rmSync(distDir, { recursive: true, force: true });
+    }
+
+    runDocumentedBuildUnderDebug(root, documented);
+    assert.equal(
+      existsSync(distDir),
+      false,
+      "absent apps/station/dist remains absent",
+    );
+
+    mkdirSync(distDir, { recursive: true });
+    const sentinel = "existing-dist-sentinel\n";
+    writeFileSync(join(distDir, "index.html"), sentinel);
+    writeFileSync(join(distDir, "extra.txt"), "keep\n");
+
+    runDocumentedBuildUnderDebug(root, documented);
+    assert.equal(
+      readFileSync(join(distDir, "index.html"), "utf8"),
+      sentinel,
+      "existing apps/station/dist/index.html was not overwritten",
+    );
+    assert.equal(readFileSync(join(distDir, "extra.txt"), "utf8"), "keep\n");
+  } finally {
+    rmSync(distDir, { recursive: true, force: true });
+    if (backupRoot !== null) {
+      cpSync(join(backupRoot, "dist"), distDir, { recursive: true });
+      rmSync(backupRoot, { recursive: true, force: true });
+    }
   }
 });
