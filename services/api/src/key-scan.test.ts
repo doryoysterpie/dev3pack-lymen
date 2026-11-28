@@ -321,3 +321,59 @@ test("the key scan is documented as node services/api/src/key-scan.ts, not an np
     }
   }
 });
+
+test("the git child receives PATH, plus NODE_V8_COVERAGE when non-empty in the parent, and README.md and key-scan.ts state that exact set", () => {
+  const entry = fileURLToPath(new URL("./key-scan.ts", import.meta.url));
+  const envKeysOf = (parentEnv: Record<string, string>): string[] => {
+    const dir = mkdtempSync(join(tmpdir(), "limen-key-scan-env-"));
+    try {
+      spawnSync("git", ["init", "-q"], {
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "" },
+      });
+      writeFileSync(join(dir, "a.txt"), "ok\n");
+      spawnSync("git", ["add", "a.txt"], {
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "" },
+      });
+      const r = spawnSync(process.execPath, [entry], {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "",
+          NODE_DEBUG: "child_process",
+          EXTRA_CALLER_VAR: "ignored",
+          ...parentEnv,
+        },
+        timeout: 30_000,
+      });
+      assert.equal(r.status, 0, r.stderr.slice(-600));
+      const block = /envPairs: \[([\s\S]*?)\]/.exec(r.stderr)?.[1];
+      assert.ok(block !== undefined, "CHILD_PROCESS logged envPairs");
+      return [...block.matchAll(/'([A-Za-z0-9_]+)=/g)].map((m) => m[1]!);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  assert.deepEqual(envKeysOf({}), ["PATH"]);
+  assert.deepEqual(envKeysOf({ NODE_V8_COVERAGE: "" }), ["PATH"]);
+  const covDir = mkdtempSync(join(tmpdir(), "limen-key-scan-cov-"));
+  try {
+    assert.deepEqual(envKeysOf({ NODE_V8_COVERAGE: covDir }), [
+      "PATH",
+      "NODE_V8_COVERAGE",
+    ]);
+  } finally {
+    rmSync(covDir, { recursive: true, force: true });
+  }
+
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  const source = readFileSync(entry, "utf8");
+  assert.match(readme, /NODE_V8_COVERAGE/, "README.md names NODE_V8_COVERAGE");
+  assert.match(
+    source,
+    /NODE_V8_COVERAGE/,
+    "key-scan.ts comment names NODE_V8_COVERAGE",
+  );
+});

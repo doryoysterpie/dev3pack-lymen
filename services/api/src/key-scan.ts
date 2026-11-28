@@ -1,8 +1,10 @@
-// Scans regular tracked files for private-key patterns (E-03): every bracketed array, and every
-// base58 run decoded to bytes, is given to the organizer-key loader's acceptsAsKeypair, alongside
-// PEM private-key header lines and the two 14-byte Ed25519 PKCS#8 DER (v1/v2) header sequences.
-// Any tracked path that cannot be read or is not a regular file is not scanned and fails the run
-// (key-scan.test.ts):
+// Scans regular tracked files for private-key patterns (E-03): `git` runs in a child process
+// given { PATH: process.env.PATH ?? "" }, to which Node adds NODE_V8_COVERAGE when non-empty in
+// the parent; no other variable from the caller reaches the child. Every bracketed array, and
+// every base58 run decoded to bytes, is given to the organizer-key loader's acceptsAsKeypair,
+// alongside PEM private-key header lines and the two 14-byte Ed25519 PKCS#8 DER (v1/v2) header
+// sequences. Any tracked path that cannot be read or is not a regular file is not scanned and
+// fails the run (key-scan.test.ts):
 //
 //   node services/api/src/key-scan.ts
 import { spawnSync } from "node:child_process";
@@ -91,6 +93,9 @@ export function scanTrackedFiles(root: string): {
   scanned: number;
   hits: { file: string; reasons: string[] }[];
 } {
+  // `git` runs in a child process given { PATH: process.env.PATH ?? "" }, to which Node adds
+  // NODE_V8_COVERAGE when non-empty in the parent; no other variable from the caller reaches the
+  // child (key-scan.test.ts).
   const listed = spawnSync("git", ["ls-files", "-z"], {
     cwd: root,
     env: { PATH: process.env.PATH ?? "" },
