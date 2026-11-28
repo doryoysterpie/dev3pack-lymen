@@ -1,5 +1,5 @@
 // HTTP server for the limen API. E-02 adds the health endpoint; E-03 adds the station QR
-// endpoint for the station display. Later units add their routes.
+// endpoint for the station display; E-05 adds POST /checkins. Later units add their routes.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
@@ -10,10 +10,20 @@ import {
 } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 
+import {
+  checkIn,
+  type CheckinRegistrations,
+  type PassMinter,
+} from "./checkin.ts";
+import { hasRepeatedKey } from "./json-keys.ts";
 import { routeReports, type ReportOptions } from "./reports.ts";
 import { schemaVersion } from "./db.ts";
 import { assertStationPage } from "./station-page.ts";
-import { issueStationQr, type StationSigner } from "./station-qr.ts";
+import {
+  issueStationQr,
+  stationAllowlist,
+  type StationSigner,
+} from "./station-qr.ts";
 import { stationDisplayToken } from "./station-token.ts";
 
 /** The API version, read from services/api/package.json. */
@@ -34,12 +44,94 @@ export interface ApiContext {
   readonly stationSigner: StationSigner;
   /** STATION_DISPLAY_TOKEN, the secret each station's display token derives from. */
   readonly stationDisplayToken: string;
-  /** The current Unix time in whole seconds. */
-  readonly now: () => number;
-  /** The current Unix time in milliseconds. Unset: now() * 1000. */
-  readonly nowMs?: () => number;
+  /**
+   * The current Unix time in milliseconds: the one clock the API reads. A time in whole seconds
+   * is floor(nowMs() / 1000), never a second clock, so a station QR's 60 s window is checked to
+   * the millisecond. createApiServer refuses a context without it.
+   */
+  readonly nowMs: () => number;
   /** The built station page, served at /station (station-page.ts). Unset or null: 503. */
   readonly stationPage?: Buffer | null;
+  /**
+   * Check-in dependencies (E-05): registration binding from E-07, minting from E-06, and the
+   * secret each pass's mint keypair is derived from. The running API (index.ts) sets them when
+   * REGISTRATION_SALT is set; unset, POST /checkins answers 503.
+   */
+  readonly checkin?: {
+    readonly registrations: CheckinRegistrations;
+    readonly minter: PassMinter;
+    readonly mintSecret: string;
+  };
+}
+
+/** Largest check-in body accepted, in bytes; a larger one is answered 413. */
+export const MAX_CHECKIN_BODY_BYTES = 8 * 1024;
+
+function readBody(req: IncomingMessage, limit: number): Promise<Buffer | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        resolve(null);
+        req.pause();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+async function postCheckin(
+  ctx: ApiContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
+    return;
+  }
+  if (ctx.checkin === undefined) {
+    sendJson(res, 503, { error: "check_in_unavailable" });
+    return;
+  }
+  if (!/^application\/json(;|$)/i.test(req.headers["content-type"] ?? "")) {
+    sendJson(res, 415, { error: "unsupported_media_type" });
+    return;
+  }
+  const raw = await readBody(req, MAX_CHECKIN_BODY_BYTES);
+  if (raw === null) {
+    sendJson(res, 413, { error: "body_too_large" }, { connection: "close" });
+    return;
+  }
+  const text = raw.toString("utf8");
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    sendJson(res, 400, { error: "invalid_json" });
+    return;
+  }
+  // JSON.parse keeps a repeated key's last value; another reader may keep its first.
+  if (hasRepeatedKey(text)) {
+    sendJson(res, 400, { error: "invalid_request", reason: "repeated_key" });
+    return;
+  }
+  const outcome = await checkIn(
+    {
+      db: ctx.db,
+      allowlist: stationAllowlist([ctx.stationSigner.publicKey]),
+      registrations: ctx.checkin.registrations,
+      minter: ctx.checkin.minter,
+      mintSecret: ctx.checkin.mintSecret,
+    },
+    body,
+    ctx.nowMs(),
+  );
+  sendJson(res, outcome.status, outcome.body);
 }
 
 // The page asks for its QR at /api on the API's own origin.
@@ -117,7 +209,7 @@ function stationQr(
         "SELECT id, starts_at, ends_at FROM sessions ORDER BY starts_at DESC, id",
       )
       .all() as { id: string; starts_at: number; ends_at: number }[];
-    const nowMs = ctx.nowMs?.() ?? ctx.now() * 1000;
+    const nowMs = ctx.nowMs();
     const now = Math.floor(nowMs / 1000);
     const session = sessions.find((s) => s.starts_at <= now && now < s.ends_at);
     issued =
@@ -148,6 +240,12 @@ function stationQr(
 }
 
 export function createApiServer(ctx: ApiContext): Server {
+  // A JavaScript caller is not held to the type, so the clock is checked here too.
+  if (typeof ctx.nowMs !== "function") {
+    throw new TypeError(
+      "createApiServer needs nowMs, the API's millisecond clock",
+    );
+  }
   if (ctx.stationPage != null) assertStationPage(ctx.stationPage);
   return createServer((req, res) => {
     try {
@@ -182,6 +280,13 @@ export function createApiServer(ctx: ApiContext): Server {
           "cache-control": "no-store",
         });
         res.end(ctx.stationPage);
+        return;
+      }
+      if (pathname === "/checkins") {
+        postCheckin(ctx, req, res).catch(() => {
+          if (!res.headersSent) sendJson(res, 500, { error: "internal" });
+          else res.destroy();
+        });
         return;
       }
       const qr = STATION_QR_PATH.exec(pathname);

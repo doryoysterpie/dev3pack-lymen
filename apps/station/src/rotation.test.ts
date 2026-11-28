@@ -312,7 +312,7 @@ test("a station's display token, as the station-token tool derives it, reaches t
     version: API_VERSION,
     stationSigner: signer,
     stationDisplayToken: secret,
-    now: () => 1795000100,
+    nowMs: () => 1795000100 * 1000,
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {

@@ -53,7 +53,7 @@ const server = createApiServer({
   version: API_VERSION,
   stationSigner: SIGNER,
   stationDisplayToken: TOKEN,
-  now: () => clock,
+  nowMs: () => clock * 1000,
 });
 let base = "";
 
@@ -120,7 +120,7 @@ test("GET /health returns 200 with the API version and the migrated schema versi
   assert.deepEqual(await res.json(), {
     status: "ok",
     version: "0.1.0",
-    schema_version: 3,
+    schema_version: 5,
   });
 });
 
@@ -297,7 +297,6 @@ test("with a millisecond clock, a QR issued 100 ms before its session ends is th
     version: API_VERSION,
     stationSigner: SIGNER,
     stationDisplayToken: TOKEN,
-    now: () => T - 1,
     nowMs: () => (T - 1) * 1000 + 900,
   });
   await new Promise<void>((resolve) =>
@@ -375,10 +374,6 @@ test("the QR endpoint reads the clock once, after its database reads, and signs 
     version: API_VERSION,
     stationSigner: SIGNER,
     stationDisplayToken: TOKEN,
-    now: () => {
-      readings += 1;
-      return Math.floor(ms / 1000);
-    },
     nowMs: () => {
       readings += 1;
       return ms;
@@ -419,7 +414,6 @@ test("a re-seed that would shorten the session while a QR request is between its
     version: API_VERSION,
     stationSigner: SIGNER,
     stationDisplayToken: TOKEN,
-    now: () => 1010,
     // Between its reads, the request lets a seed run on another connection. The seed's clock
     // reads 900, when s1 has not started, so its rules allow moving s1's end to 1030.
     nowMs: () => {
@@ -478,7 +472,7 @@ test("a QR request while a seed holds the write lock gets 503, not a QR from a s
     version: API_VERSION,
     stationSigner: SIGNER,
     stationDisplayToken: TOKEN,
-    now: () => 1010,
+    nowMs: () => 1010 * 1000,
   });
   await new Promise<void>((resolve) => locked.listen(0, "127.0.0.1", resolve));
   seedDb.exec("BEGIN IMMEDIATE");
