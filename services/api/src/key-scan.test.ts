@@ -15,7 +15,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { base58, keyMaterialIn, scanTrackedFiles } from "./key-scan.ts";
+import {
+  base58,
+  keyMaterialIn,
+  runKeyScan,
+  scanTrackedFiles,
+} from "./key-scan.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -376,4 +381,49 @@ test("the git child receives PATH, plus NODE_V8_COVERAGE when non-empty in the p
     /NODE_V8_COVERAGE/,
     "key-scan.ts comment names NODE_V8_COVERAGE",
   );
+});
+
+test("a file is counted as scanned only after the matcher succeeds, so a matcher exception counts as unreadable only and not as scanned or as a match", () => {
+  const dir = mkdtempSync(join(tmpdir(), "limen-key-scan-throw-"));
+  try {
+    const git = (...args: string[]) =>
+      spawnSync("git", args, {
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "" },
+        encoding: "utf8",
+      });
+    git("init", "-q");
+    writeFileSync(join(dir, "clean.txt"), "clean\n");
+    writeFileSync(join(dir, "flagged.txt"), "flagged\n");
+    writeFileSync(join(dir, "throws.txt"), "throws\n");
+    git("add", "clean.txt", "flagged.txt", "throws.txt");
+
+    const throwingMatcher = (bytes: Buffer): string[] => {
+      const text = bytes.toString("utf8");
+      if (text === "throws\n") throw new Error("matcher failed");
+      if (text === "flagged\n") return ["pem-private-key"];
+      return [];
+    };
+
+    const result = scanTrackedFiles(dir, throwingMatcher);
+    assert.deepEqual(result, {
+      files: 3,
+      scanned: 2,
+      hits: [
+        { file: "flagged.txt", reasons: ["pem-private-key"] },
+        { file: "throws.txt", reasons: ["unreadable"] },
+      ],
+    });
+
+    const cli = runKeyScan(dir, throwingMatcher);
+    assert.deepEqual(cli, {
+      exitCode: 1,
+      stderr:
+        "key-scan: flagged.txt: pem-private-key\nkey-scan: throws.txt: unreadable\n",
+      stdout:
+        "key-scan: 2 of 3 tracked paths scanned, 1 with key-scan pattern matches, 1 unreadable or non-regular.\n",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

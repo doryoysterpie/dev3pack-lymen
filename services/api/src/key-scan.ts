@@ -87,8 +87,11 @@ export function keyMaterialIn(bytes: Buffer): string[] {
   return [...found];
 }
 
-/** Checks every path git tracks under `root`; unreadable or non-regular paths are not scanned and are recorded in `hits`. */
-export function scanTrackedFiles(root: string): {
+/** Checks every path git tracks under `root`; unreadable or non-regular paths, or paths where `match` throws, are not scanned and are recorded in `hits`. */
+export function scanTrackedFiles(
+  root: string,
+  match: (bytes: Buffer) => readonly string[] = keyMaterialIn,
+): {
   files: number;
   scanned: number;
   hits: { file: string; reasons: string[] }[];
@@ -110,8 +113,8 @@ export function scanTrackedFiles(root: string): {
     try {
       if (lstatSync(path).isFile()) {
         const bytes = readFileSync(path);
+        reasons = [...match(bytes)];
         scanned++;
-        reasons = keyMaterialIn(bytes);
       } else {
         reasons = ["not-a-regular-file"];
       }
@@ -123,14 +126,24 @@ export function scanTrackedFiles(root: string): {
   return { files: names.length, scanned, hits };
 }
 
-if (isMainModule(import.meta.url)) {
-  const { files, scanned, hits } = scanTrackedFiles(process.cwd());
-  for (const { file, reasons } of hits)
-    console.error(`key-scan: ${file}: ${reasons.join(", ")}`);
+/** Runs `scanTrackedFiles` and returns the CLI output and exit status. */
+export function runKeyScan(
+  root: string,
+  match: (bytes: Buffer) => readonly string[] = keyMaterialIn,
+): { exitCode: 0 | 1; stdout: string; stderr: string } {
+  const { files, scanned, hits } = scanTrackedFiles(root, match);
+  const stderr = hits
+    .map(({ file, reasons }) => `key-scan: ${file}: ${reasons.join(", ")}\n`)
+    .join("");
   const unscanned = files - scanned;
   const matched = hits.length - unscanned;
-  console.log(
-    `key-scan: ${scanned} of ${files} tracked paths scanned, ${matched} with key-scan pattern matches, ${unscanned} unreadable or non-regular.`,
-  );
-  if (hits.length > 0) process.exitCode = 1;
+  const stdout = `key-scan: ${scanned} of ${files} tracked paths scanned, ${matched} with key-scan pattern matches, ${unscanned} unreadable or non-regular.\n`;
+  return { exitCode: hits.length > 0 ? 1 : 0, stdout, stderr };
+}
+
+if (isMainModule(import.meta.url)) {
+  const { exitCode, stdout, stderr } = runKeyScan(process.cwd());
+  if (stderr !== "") process.stderr.write(stderr);
+  process.stdout.write(stdout);
+  if (exitCode !== 0) process.exitCode = exitCode;
 }
