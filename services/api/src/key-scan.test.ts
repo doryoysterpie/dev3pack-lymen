@@ -1,5 +1,5 @@
 // E-03: the private-key content scan that CI runs over every tracked file (key-scan.ts). Every
-// sample is built at run time, so this file holds no key material itself.
+// sample is built at run time, so this file matches none of the key scan's patterns itself.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
@@ -98,7 +98,7 @@ test("near misses are not hits: a public key, a real signature and random 64 byt
     assert.deepEqual(keyMaterialIn(Buffer.from(text)), [], text.slice(0, 40));
 });
 
-test("no tracked file holds private-key material", () => {
+test("no tracked file matches the key scan's patterns", () => {
   const { files, hits } = scanTrackedFiles(ROOT);
   assert.ok(files > 50, `${files} tracked files scanned`);
   assert.deepEqual(hits, []);
@@ -125,7 +125,11 @@ test("CI runs the scan, and git ignores .der, .pem, .key and .p12 files anywhere
   }
 });
 
-test("keyMaterialIn matches the 14-byte Ed25519 PKCS#8 DER header sequences alone (including truncated headers), and the CI label and README state exact match and failure conditions", () => {
+test("keyMaterialIn matches the 14-byte Ed25519 PKCS#8 DER header sequences alone (including truncated headers) and PEM header text anywhere in the bytes, and .gitignore, the CI label and README state exact match and failure conditions", () => {
+  assert.deepEqual(
+    keyMaterialIn(Buffer.from(`inline -----BEGIN ${"PRIVATE KEY"}----- text`)),
+    ["pem-private-key"],
+  );
   for (const hex of [
     "020100300506032b657004220420",
     "020101300506032b657004220420",
@@ -135,6 +139,13 @@ test("keyMaterialIn matches the 14-byte Ed25519 PKCS#8 DER header sequences alon
     assert.deepEqual(keyMaterialIn(headerOnly), ["pkcs8-der"]);
     assert.deepEqual(keyMaterialIn(headerOnly.subarray(0, 13)), []);
   }
+
+  const gitignore = readFileSync(
+    new URL("../../../.gitignore", import.meta.url),
+    "utf8",
+  );
+  assert.match(gitignore, /no tracked file matches the key scan's patterns/);
+  assert.doesNotMatch(gitignore, /Committed key material is caught/i);
 
   const ci = readFileSync(
     new URL("../../../.github/workflows/lint.yml", import.meta.url),
@@ -157,11 +168,18 @@ test("keyMaterialIn matches the 14-byte Ed25519 PKCS#8 DER header sequences alon
   );
   assert.match(readme, /untracked files or git history/i);
   assert.match(readme, /non-key secrets/i);
-  assert.match(readme, /PEM private-key header/i);
+  assert.match(readme, /PEM private-key header text anywhere/i);
+  assert.doesNotMatch(readme, /PEM private-key header lines/i);
   assert.match(readme, /020100300506032b657004220420/);
   assert.match(readme, /020101300506032b657004220420/);
   assert.match(readme, /truncated header/i);
   assert.match(readme, /not scanned and fails the run/i);
+
+  const scanSource = readFileSync(
+    new URL("./key-scan.ts", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(scanSource, /PEM private-key header lines/i);
 });
 
 test("the scan flags exactly what the organizer-key loader accepts: every number form JSON allows, and base58 of any length", async () => {

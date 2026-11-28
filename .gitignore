@@ -25,8 +25,8 @@ id.json
 
 # OS files
 .DS_Store
-# Key files by extension, anywhere. Committed key material is caught by content in CI, whatever
-# its name (services/api/src/key-scan.ts).
+# Key files by extension, anywhere. CI checks that no tracked file matches the key scan's patterns,
+# whatever its name (services/api/src/key-scan.ts).
 *.der
 *.pem
 *.key

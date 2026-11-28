@@ -2,9 +2,9 @@
 // given { PATH: process.env.PATH ?? "" }, to which Node adds NODE_V8_COVERAGE when non-empty in
 // the parent; no other variable from the caller reaches the child. Every bracketed array, and
 // every base58 run decoded to bytes, is given to the organizer-key loader's acceptsAsKeypair,
-// alongside PEM private-key header lines and the two 14-byte Ed25519 PKCS#8 DER (v1/v2) header
-// sequences. Any tracked path that cannot be read or is not a regular file is not scanned and
-// fails the run (key-scan.test.ts):
+// alongside PEM private-key header text anywhere in the file and the two 14-byte Ed25519 PKCS#8
+// DER (v1/v2) header sequences. Any tracked path that cannot be read or is not a regular file is
+// not scanned and fails the run (key-scan.test.ts):
 //
 //   node services/api/src/key-scan.ts
 import { spawnSync } from "node:child_process";
