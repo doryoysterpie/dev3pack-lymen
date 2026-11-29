@@ -42,7 +42,8 @@ export type UndecodedReason =
   | "instruction-not-decoded"
   | "unexpected-data"
   | "invalid-data"
-  | "missing-accounts";
+  | "missing-accounts"
+  | "advance-nonce-two-accounts";
 
 export type Decoded =
   | {
@@ -278,7 +279,14 @@ function decodeSystem(data: Uint8Array, accounts: readonly Account[]): Decoded {
       };
     case SYSTEM_ADVANCE_NONCE:
       if (data.length !== 4) return undecoded(id, "unexpected-data");
-      if (accounts.length < 3) return undecoded(id, "missing-accounts");
+      if (accounts.length < 2) return undecoded(id, "missing-accounts");
+      // agave a64fa73, programs/system/src/system_processor.rs:411 and
+      // system_instruction.rs:42 accept a two-account form where the nonce
+      // account signs as its own authority; limen reads only the three-account
+      // form.
+      if (accounts.length === 2) {
+        return undecoded(id, "advance-nonce-two-accounts");
+      }
       return {
         kind: "advance-nonce",
         nonce: accounts[0],

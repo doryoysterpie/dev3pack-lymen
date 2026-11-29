@@ -274,6 +274,8 @@ const UNDECODED: Readonly<Record<UndecodedReason, string>> = {
     " with instruction data of a length limen does not expect.",
   "invalid-data": " with instruction data limen cannot read.",
   "missing-accounts": " with fewer accounts than the instruction needs.",
+  "advance-nonce-two-accounts":
+    " with AdvanceNonceAccount in its two-account form; limen reads this instruction only in its three-account form.",
 };
 
 // A multisig the wallet signs for is still an authority that is not the

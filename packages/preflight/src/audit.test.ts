@@ -396,3 +396,35 @@ describe("audit 11: a filled cosigner slot is not called signed", () => {
     assert.equal(JSON.stringify(got).includes('"signed"'), false);
   });
 });
+
+describe("the audit of 451aa8d, Major 6: two-account AdvanceNonceAccount", () => {
+  it("distinguishes the two-account AdvanceNonceAccount form from missing accounts", () => {
+    const data = Buffer.from([4, 0, 0, 0]);
+    const twoAccounts = new web3.TransactionInstruction({
+      programId: web3.SystemProgram.programId,
+      keys: [
+        { pubkey: user, isSigner: true, isWritable: true },
+        {
+          pubkey: web3.SYSVAR_RECENT_BLOCKHASHES_PUBKEY,
+          isSigner: false,
+          isWritable: false,
+        },
+      ],
+      data,
+    });
+    assert.deepEqual(
+      summary([twoAccounts]).undecoded,
+      undecodedAt(SYSTEM_PROGRAM, "advance-nonce-two-accounts"),
+    );
+
+    const oneAccount = new web3.TransactionInstruction({
+      programId: web3.SystemProgram.programId,
+      keys: [{ pubkey: user, isSigner: true, isWritable: true }],
+      data,
+    });
+    assert.deepEqual(
+      summary([oneAccount]).undecoded,
+      undecodedAt(SYSTEM_PROGRAM, "missing-accounts"),
+    );
+  });
+});

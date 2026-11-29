@@ -344,6 +344,80 @@ describe("transaction card text", () => {
     );
   });
 
+  it("Major 6: states that limen reads AdvanceNonceAccount only in its three-account form when given two accounts", async () => {
+    const data = Buffer.from([4, 0, 0, 0]);
+    const twoAccountNonce = new web3.TransactionInstruction({
+      programId: web3.SystemProgram.programId,
+      keys: [
+        {
+          pubkey: new web3.PublicKey(fixture.user),
+          isSigner: true,
+          isWritable: true,
+        },
+        {
+          pubkey: web3.SYSVAR_RECENT_BLOCKHASHES_PUBKEY,
+          isSigner: false,
+          isWritable: false,
+        },
+      ],
+      data,
+    });
+    const twoCard = transactionCardText(
+      LINK,
+      null,
+      await preflight(
+        offline,
+        legacy(fixture.user, [twoAccountNonce], fixture.keys.mint),
+        fixture.user,
+      ),
+    );
+    assert.equal(
+      twoCard.title,
+      "Fallback: limen cannot decode all of this transaction",
+    );
+    assert.equal(twoCard.tone, "flagged");
+    assert.deepEqual(
+      twoCard.rows.filter((row) => row.label === "Not decoded"),
+      [
+        {
+          label: "Not decoded",
+          value: `Instruction 1 calls ${SYSTEM_PROGRAM} with AdvanceNonceAccount in its two-account form; limen reads this instruction only in its three-account form.`,
+        },
+      ],
+    );
+    assert.doesNotMatch(JSON.stringify(twoCard), /fewer accounts/);
+
+    const oneAccountNonce = new web3.TransactionInstruction({
+      programId: web3.SystemProgram.programId,
+      keys: [
+        {
+          pubkey: new web3.PublicKey(fixture.user),
+          isSigner: true,
+          isWritable: true,
+        },
+      ],
+      data,
+    });
+    const oneCard = transactionCardText(
+      LINK,
+      null,
+      await preflight(
+        offline,
+        legacy(fixture.user, [oneAccountNonce], fixture.keys.mint),
+        fixture.user,
+      ),
+    );
+    assert.deepEqual(
+      oneCard.rows.filter((row) => row.label === "Not decoded"),
+      [
+        {
+          label: "Not decoded",
+          value: `Instruction 1 calls ${SYSTEM_PROGRAM} with fewer accounts than the instruction needs.`,
+        },
+      ],
+    );
+  });
+
   it("m6: shows a set priority fee in SOL", async () => {
     const result = await preflight(
       offline,
