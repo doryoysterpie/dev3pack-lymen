@@ -1,5 +1,5 @@
-// Mobile Wallet Adapter calls (E-09). This module needs the native adapter,
-// so it runs only in a native build on Android; the Node tests do not load it.
+// Mobile Wallet Adapter calls (E-09). In production transact opens the native
+// adapter on Android; tests pass a session runner in its place.
 
 import { transact } from "@solana-mobile/mobile-wallet-adapter-protocol";
 
@@ -12,52 +12,104 @@ export interface WalletSession {
   readonly authToken: string;
 }
 
+export class WalletError extends Error {}
+
 /** Asks the wallet to connect on devnet and returns its first account. */
-export async function connectWallet(): Promise<WalletSession> {
-  return transact(async (wallet) => {
-    const auth = await wallet.authorize({
-      identity: APP_IDENTITY,
-      chain: WALLET_CHAIN,
+export async function connectWallet(
+  run: typeof transact = transact,
+): Promise<WalletSession> {
+  try {
+    return await run(async (wallet) => {
+      let auth;
+      try {
+        auth = await wallet.authorize({
+          identity: APP_IDENTITY,
+          chain: WALLET_CHAIN,
+        });
+      } catch {
+        throw new WalletError("wallet authorization did not complete");
+      }
+      const first = Array.isArray(auth?.accounts)
+        ? auth.accounts[0]
+        : undefined;
+      const address = first === undefined ? null : walletAddress(first);
+      if (address === null) {
+        throw new WalletError("the wallet gave no readable account");
+      }
+      return {
+        address,
+        authToken: typeof auth.auth_token === "string" ? auth.auth_token : "",
+      };
     });
-    const first = auth.accounts[0];
-    const address = first === undefined ? null : walletAddress(first);
-    if (address === null) {
-      throw new Error("the wallet returned no account limen can read");
-    }
-    return { address, authToken: auth.auth_token };
-  });
+  } catch (error) {
+    if (error instanceof WalletError) throw error;
+    throw new WalletError("wallet authorization did not complete");
+  }
 }
 
 /**
  * Hands the transaction to the wallet to sign and send, and returns the
- * signature in base58. Refuses when the wallet now answers with a different
- * account than the one the pre-flight ran for.
+ * signature in base58. Refuses when the wallet gives no readable account,
+ * answers with a different account than the one checked, or gives no readable
+ * 64-byte signature.
  */
 export async function signAndSend(
   session: WalletSession,
   transactionBase64: string,
+  run: typeof transact = transact,
 ): Promise<string> {
-  return transact(async (wallet) => {
-    const auth = await wallet.authorize({
-      identity: APP_IDENTITY,
-      chain: WALLET_CHAIN,
-      auth_token: session.authToken,
+  try {
+    return await run(async (wallet) => {
+      let auth;
+      try {
+        auth = await wallet.authorize({
+          identity: APP_IDENTITY,
+          chain: WALLET_CHAIN,
+          auth_token: session.authToken,
+        });
+      } catch {
+        throw new WalletError("wallet authorization did not complete");
+      }
+      const first = Array.isArray(auth?.accounts)
+        ? auth.accounts[0]
+        : undefined;
+      const address = first === undefined ? null : walletAddress(first);
+      if (address === null) {
+        throw new WalletError("the wallet gave no readable account");
+      }
+      if (address !== session.address) {
+        throw new WalletError(
+          "the wallet answered with a different account than the one checked",
+        );
+      }
+      let signed;
+      try {
+        signed = await wallet.signAndSendTransactions({
+          payloads: [transactionBase64],
+        });
+      } catch {
+        throw new WalletError("wallet sign-and-send did not complete");
+      }
+      const rawSignature = Array.isArray(signed?.signatures)
+        ? signed.signatures[0]
+        : undefined;
+      if (rawSignature === undefined) {
+        throw new WalletError("the wallet returned no signature");
+      }
+      const signature =
+        typeof rawSignature === "string" ? decodeBase64(rawSignature) : null;
+      if (signature === null) {
+        throw new WalletError("the wallet gave no readable signature");
+      }
+      if (signature.length !== 64) {
+        throw new WalletError(
+          "the wallet returned a signature of the wrong length",
+        );
+      }
+      return encodeBase58(signature);
     });
-    const first = auth.accounts[0];
-    const address = first === undefined ? null : walletAddress(first);
-    if (address !== session.address) {
-      throw new Error(
-        "the wallet answered with a different account than the one checked",
-      );
-    }
-    const { signatures } = await wallet.signAndSendTransactions({
-      payloads: [transactionBase64],
-    });
-    const signature =
-      signatures[0] === undefined ? null : decodeBase64(signatures[0]);
-    if (signature === null || signature.length !== 64) {
-      throw new Error("the wallet returned no signature");
-    }
-    return encodeBase58(signature);
-  });
+  } catch (error) {
+    if (error instanceof WalletError) throw error;
+    throw new WalletError("the wallet session did not complete");
+  }
 }
