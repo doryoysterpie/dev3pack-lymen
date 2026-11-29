@@ -332,6 +332,18 @@ describe("transaction card text", () => {
     );
   });
 
+  it("Major 5: stops with an unusable replacement fee payer card when an unset-payer request is given the all-zero address", () => {
+    const card = transactionCardText(LINK, null, {
+      kind: "unusable-fee-payer",
+    });
+    assert.equal(card.title, "Stopped: unusable replacement fee payer");
+    assert.equal(card.tone, "flagged");
+    assert.equal(
+      card.status,
+      "limen holds this transaction: the request left its fee payer unset, and the all-zero address given for your wallet cannot replace an unset fee payer.",
+    );
+  });
+
   it("m6: shows a set priority fee in SOL", async () => {
     const result = await preflight(
       offline,

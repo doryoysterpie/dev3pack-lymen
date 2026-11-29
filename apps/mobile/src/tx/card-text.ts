@@ -549,6 +549,15 @@ export function transactionCardText(
       rows: [from],
     };
   }
+  if (result.kind === "unusable-fee-payer") {
+    return {
+      title: "Stopped: unusable replacement fee payer",
+      tone: "flagged",
+      status:
+        "limen holds this transaction: the request left its fee payer unset, and the all-zero address given for your wallet cannot replace an unset fee payer.",
+      rows: [from],
+    };
+  }
   if (result.kind === "malformed") {
     return {
       // Ruling 20a, item 7: the heading says what limen knows, that it

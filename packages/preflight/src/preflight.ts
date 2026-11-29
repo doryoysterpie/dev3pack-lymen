@@ -113,6 +113,8 @@ export type Preflight =
   | { readonly kind: "user-not-fee-payer"; readonly feePayer: string }
   /** No wallet was named, or the one named is not a public key. */
   | { readonly kind: "user-not-given" }
+  /** The request left its fee payer unset and the replacement payer is unusable. */
+  | { readonly kind: "unusable-fee-payer" }
   | {
       readonly kind: "ready";
       /** The transaction checked, and the one to sign. */
@@ -267,7 +269,11 @@ export async function preflight(
   let bytes = received;
   if (unset !== null) {
     const rebuilt = withFeePayer(unset, user);
-    if (!rebuilt.ok) return { kind: "malformed", problem: rebuilt.problem };
+    if (!rebuilt.ok) {
+      return rebuilt.problem === "unusable-fee-payer"
+        ? { kind: "unusable-fee-payer" }
+        : { kind: "malformed", problem: rebuilt.problem };
+    }
     bytes = rebuilt.bytes;
   }
   const base64 = unset !== null ? encodeBase64(bytes) : sent;
@@ -516,13 +522,25 @@ export function forSigning(
   latestBlockhash: string,
 ): string {
   if (!result.summary.signers.unsigned) return result.base64;
-  const hash = decodePublicKey(latestBlockhash);
-  const bytes = decodeBase64(result.base64);
-  if (hash === null || bytes === null) {
-    throw new Error("forSigning: bad blockhash or transaction");
+  const hash =
+    typeof latestBlockhash === "string"
+      ? decodePublicKey(latestBlockhash)
+      : null;
+  if (hash === null) {
+    throw new Error("forSigning: the blockhash is not a 32-byte base58 hash");
+  }
+  const bytes =
+    typeof result.base64 === "string" ? decodeBase64(result.base64) : null;
+  if (bytes === null) {
+    throw new Error("forSigning: the transaction is not readable base64");
   }
   const { messageBytes, blockhashOffset } = result.transaction;
   const at = bytes.length - messageBytes.length + blockhashOffset;
+  if (!Number.isInteger(at) || at < 0 || at + 32 > bytes.length) {
+    throw new Error(
+      "forSigning: the blockhash offset is outside the transaction",
+    );
+  }
   const out = bytes.slice();
   out.set(hash, at);
   return encodeBase64(out);
@@ -581,6 +599,23 @@ export function toReport(result: Preflight): PreflightReport {
   );
 }
 
+function copyBytes(value: unknown): Uint8Array | null {
+  if (!ArrayBuffer.isView(value)) return null;
+  try {
+    if (!(value instanceof Uint8Array)) return null;
+    const view = new Uint8Array(
+      value.buffer,
+      value.byteOffset,
+      value.byteLength,
+    );
+    const out = new Uint8Array(view.length);
+    out.set(view);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * For a server holding transaction bytes, such as a stored evidence bundle:
  * simulates on devnet through the JSON-RPC endpoint given and decodes the result into the
@@ -599,19 +634,39 @@ export async function preflightTransaction(
   drainPattern: boolean;
   simulatedAt: Pick<SimulatedAt, "slot"> | null;
 }> {
-  // A JavaScript caller can pass anything; only bytes are a transaction.
-  if (!(transaction instanceof Uint8Array)) {
+  // A JavaScript caller can pass anything; only readable bytes are a transaction.
+  const bytes = copyBytes(transaction);
+  if (bytes === null) {
     return {
       summary: { kind: "malformed", problem: "not-bytes" },
       drainPattern: false,
       simulatedAt: null,
     };
   }
-  const result = await preflight(
-    options.endpoint,
-    encodeBase64(transaction),
-    options.user,
-  );
+  if (typeof options !== "object" || options === null) {
+    return {
+      summary: { kind: "user-not-given" },
+      drainPattern: false,
+      simulatedAt: null,
+    };
+  }
+  let user: unknown;
+  try {
+    user = options.user;
+  } catch {
+    return {
+      summary: { kind: "user-not-given" },
+      drainPattern: false,
+      simulatedAt: null,
+    };
+  }
+  let endpoint: RpcEndpoint;
+  try {
+    endpoint = options.endpoint;
+  } catch {
+    endpoint = null as unknown as RpcEndpoint;
+  }
+  const result = await preflight(endpoint, encodeBase64(bytes), user as string);
   const summary = toReport(result);
   return {
     summary,

@@ -132,7 +132,7 @@ export function withTimeout<T>(
   const timers = globalThis as unknown as Timers;
   return new Promise<T>((resolve, reject) => {
     const id = timers.setTimeout(() => reject(error()), ms);
-    promise.then(
+    Promise.resolve(promise).then(
       (value) => {
         timers.clearTimeout(id);
         resolve(value);
@@ -772,13 +772,22 @@ function checkedEndpoint(endpoint: unknown): Required<RpcEndpoint> {
   if (typeof endpoint !== "object" || endpoint === null) {
     throw new RpcError("shape", "not an RPC endpoint");
   }
-  const { url, fetch, timeoutMs } = endpoint as Record<string, unknown>;
+  let url: unknown;
+  let fetch: unknown;
+  let timeoutMs: unknown;
+  try {
+    ({ url, fetch, timeoutMs } = endpoint as Record<string, unknown>);
+  } catch {
+    throw new RpcError("shape", "not an RPC endpoint");
+  }
   if (
     typeof url !== "string" ||
     url.length === 0 ||
     typeof fetch !== "function" ||
     (timeoutMs !== undefined &&
-      (typeof timeoutMs !== "number" || !(timeoutMs > 0)))
+      (typeof timeoutMs !== "number" ||
+        !Number.isFinite(timeoutMs) ||
+        !(timeoutMs > 0)))
   ) {
     throw new RpcError("shape", "not an RPC endpoint");
   }

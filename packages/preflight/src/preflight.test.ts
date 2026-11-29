@@ -381,6 +381,34 @@ describe("signing gate", () => {
       sponsored.transaction,
     );
   });
+
+  it("swept: forSigning names the exact check that failed", async () => {
+    const rpc = drainerRpc();
+    const result = ready(await preflight(rpc, drainer.transaction, USER));
+    const fresh = "GsJrhpq3YeSBYmKAtkbQFjYN9EoLJvVJvfvs9pTQ84Hc";
+    assert.throws(() => forSigning(result, "not a hash"), {
+      message: "forSigning: the blockhash is not a 32-byte base58 hash",
+    });
+    assert.throws(
+      () => forSigning({ ...result, base64: "not base64!" }, fresh),
+      {
+        message: "forSigning: the transaction is not readable base64",
+      },
+    );
+    assert.throws(
+      () =>
+        forSigning(
+          {
+            ...result,
+            transaction: { ...result.transaction, blockhashOffset: 9999 },
+          },
+          fresh,
+        ),
+      {
+        message: "forSigning: the blockhash offset is outside the transaction",
+      },
+    );
+  });
 });
 
 describe("ruling 20a, item 6: the run's keys are the message's", () => {

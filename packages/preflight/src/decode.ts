@@ -605,9 +605,16 @@ function decodeComputeBudget(data: Uint8Array): Decoded {
 
 function decodeMemo(data: Uint8Array): Decoded {
   const printable = data.every((byte) => byte >= 0x20 && byte <= 0x7e);
+  let text: string | null = null;
+  if (printable) {
+    text = "";
+    for (let i = 0; i < data.length; i += 1) {
+      text += String.fromCharCode(data[i]);
+    }
+  }
   return {
     kind: "memo",
-    text: printable ? String.fromCharCode(...data) : null,
+    text,
     length: data.length,
   };
 }

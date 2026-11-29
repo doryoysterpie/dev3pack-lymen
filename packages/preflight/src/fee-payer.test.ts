@@ -320,3 +320,164 @@ describe("n4: a rebuild that needs more accounts than a message holds", () => {
     assert.equal(server.drainPattern, false);
   });
 });
+
+describe("the audit of 451aa8d, Major 5: unusable replacement payer and input throws", () => {
+  const rpc = recordedEndpoint({
+    accounts: {},
+    simulation: { err: null, accounts: {} },
+  });
+
+  it("refuses the all-zero public key as replacement fee payer with a typed refusal instead of throwing", async () => {
+    const unsetBytes = build(unsetPayer, [transfer()]);
+    const parsedUnset = readUnsetFeePayer(unsetBytes);
+    assert.ok(parsedUnset !== null);
+    assert.deepEqual(withFeePayer(parsedUnset, UNSET_FEE_PAYER), {
+      ok: false,
+      problem: "unusable-fee-payer",
+    });
+    assert.deepEqual(
+      await preflight(rpc, encodeBase64(unsetBytes), UNSET_FEE_PAYER),
+      { kind: "unusable-fee-payer" },
+    );
+    assert.deepEqual(
+      await preflightTransaction(unsetBytes, {
+        endpoint: rpc,
+        user: UNSET_FEE_PAYER,
+      }),
+      {
+        summary: { kind: "unusable-fee-payer" },
+        drainPattern: false,
+        simulatedAt: null,
+      },
+    );
+  });
+
+  it("swept: returns typed refusals rather than throwing on malformed inputs to preflightTransaction", async () => {
+    const validBytes = build(user, [transfer()]);
+
+    // Missing or non-object options.
+    for (const badOptions of [undefined, null, 7, "x"]) {
+      assert.deepEqual(
+        await preflightTransaction(validBytes, badOptions as never),
+        {
+          summary: { kind: "user-not-given" },
+          drainPattern: false,
+          simulatedAt: null,
+        },
+      );
+    }
+
+    // Throwing getter on options.user.
+    const throwingUser = Object.defineProperty({ endpoint: rpc }, "user", {
+      get() {
+        throw new Error("user getter threw");
+      },
+    });
+    assert.deepEqual(
+      await preflightTransaction(validBytes, throwingUser as never),
+      {
+        summary: { kind: "user-not-given" },
+        drainPattern: false,
+        simulatedAt: null,
+      },
+    );
+
+    // Throwing getter on options.endpoint and on endpoint properties.
+    const throwingEndpointOption = Object.defineProperty(
+      { user: fixture.user },
+      "endpoint",
+      {
+        get() {
+          throw new Error("endpoint getter threw");
+        },
+      },
+    );
+    const fromThrowingOption = await preflightTransaction(
+      validBytes,
+      throwingEndpointOption as never,
+    );
+    assert.equal(fromThrowingOption.summary.kind, "ready");
+    if (fromThrowingOption.summary.kind === "ready") {
+      assert.deepEqual(fromThrowingOption.summary.simulation, {
+        status: "not-run",
+        reason: "not an RPC endpoint",
+      });
+    }
+
+    const throwingUrl = Object.defineProperty({}, "url", {
+      get() {
+        throw new Error("url getter threw");
+      },
+    });
+    const fromThrowingUrl = await preflightTransaction(validBytes, {
+      endpoint: throwingUrl as never,
+      user: fixture.user,
+    });
+    assert.equal(fromThrowingUrl.summary.kind, "ready");
+    if (fromThrowingUrl.summary.kind === "ready") {
+      assert.deepEqual(fromThrowingUrl.summary.simulation, {
+        status: "not-run",
+        reason: "not an RPC endpoint",
+      });
+    }
+
+    // Fake Uint8Array prototype, Proxy with throwing traps, and detached buffer.
+    const fakeTypedArray = Object.create(Uint8Array.prototype) as Uint8Array;
+    const hostileProxy = new Proxy(new Uint8Array(8), {
+      getPrototypeOf() {
+        throw new Error("proxy trap threw");
+      },
+      get() {
+        throw new Error("proxy trap threw");
+      },
+    });
+    const buffer = new ArrayBuffer(64);
+    const detached = new Uint8Array(buffer);
+    (buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer();
+
+    for (const badBytes of [fakeTypedArray, hostileProxy, detached]) {
+      assert.deepEqual(
+        await preflightTransaction(badBytes, {
+          endpoint: rpc,
+          user: fixture.user,
+        }),
+        {
+          summary: { kind: "malformed", problem: "not-bytes" },
+          drainPattern: false,
+          simulatedAt: null,
+        },
+      );
+    }
+
+    const infiniteTimeout = await preflightTransaction(validBytes, {
+      endpoint: {
+        url: "https://rpc.example/",
+        fetch: rpc.fetch,
+        timeoutMs: Number.POSITIVE_INFINITY,
+      },
+      user: fixture.user,
+    });
+    assert.equal(infiniteTimeout.summary.kind, "ready");
+    if (infiniteTimeout.summary.kind === "ready") {
+      assert.deepEqual(infiniteTimeout.summary.simulation, {
+        status: "not-run",
+        reason: "not an RPC endpoint",
+      });
+    }
+
+    const nonPromiseFetch = await preflightTransaction(validBytes, {
+      endpoint: {
+        url: "https://rpc.example/",
+        fetch: (() => null) as never,
+      },
+      user: fixture.user,
+    });
+    assert.equal(nonPromiseFetch.summary.kind, "ready");
+    if (nonPromiseFetch.summary.kind === "ready") {
+      assert.deepEqual(nonPromiseFetch.summary.simulation, {
+        status: "not-run",
+        reason: "limen could not confirm devnet: the answer is not an object",
+      });
+    }
+  });
+});

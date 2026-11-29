@@ -28,6 +28,7 @@
 // A transaction with any signature, or with another fee payer, is left as it
 // was sent.
 
+import { decodePublicKey } from "./base58.ts";
 import { encodeTransaction } from "./encode.ts";
 import { SYSTEM_PROGRAM } from "./programs.ts";
 import {
@@ -73,23 +74,34 @@ const MAX_SIGNERS = 255;
 
 export type Rebuilt =
   | { readonly ok: true; readonly bytes: Uint8Array }
-  | { readonly ok: false; readonly problem: WireProblem };
+  | {
+      readonly ok: false;
+      readonly problem: WireProblem | "unusable-fee-payer";
+    };
 
 /**
  * The transaction from readUnsetFeePayer, rebuilt with user as fee payer.
  * Adding the wallet can push the message past 256 accounts, or past 255
  * required signatures; the rebuild then refuses it as malformed, as the
- * parser would refuse the rebuilt bytes.
+ * parser would refuse the rebuilt bytes. An all-zero or unreadable user is
+ * refused as unusable-fee-payer rather than thrown.
  */
 export function withFeePayer(
   transaction: ParsedTransaction,
   user: string,
 ): Rebuilt {
-  if (user === UNSET_FEE_PAYER) {
-    throw new Error("withFeePayer: the zero key cannot pay the fee");
+  if (
+    typeof user !== "string" ||
+    decodePublicKey(user) === null ||
+    user === UNSET_FEE_PAYER
+  ) {
+    return { ok: false, problem: "unusable-fee-payer" };
   }
   const { message } = transaction;
   const { header, staticKeys, instructions } = message;
+  if (new Set(staticKeys).size !== staticKeys.length) {
+    return { ok: false, problem: "duplicate-key" };
+  }
   const count = staticKeys.length;
   const writableSigners =
     header.numRequiredSignatures - header.numReadonlySignedAccounts;
@@ -133,13 +145,10 @@ export function withFeePayer(
     if (entry.was !== null) moved.set(entry.was, i);
   });
   const shift = entries.length - count;
-  const renumber = (index: number): number => {
+  const renumber = (index: number): number | null => {
+    if (!Number.isInteger(index) || index < 0) return null;
     if (index >= count) return index + shift;
-    const to = moved.get(index);
-    if (to === undefined) {
-      throw new Error(`withFeePayer: account ${index} has no place`);
-    }
-    return to;
+    return moved.get(index) ?? null;
   };
 
   const lookedUp = message.lookups.reduce(
@@ -152,25 +161,46 @@ export function withFeePayer(
   }
   const signers = entries.filter((entry) => entry.signer);
   if (signers.length > MAX_SIGNERS) return { ok: false, problem: "bad-header" };
-  const bytes = encodeTransaction(
-    signers.map(() => new Uint8Array(64)),
-    {
-      ...message,
-      header: {
-        numRequiredSignatures: signers.length,
-        numReadonlySignedAccounts: signers.filter((entry) => !entry.writable)
-          .length,
-        numReadonlyUnsignedAccounts: entries.filter(
-          (entry) => !entry.signer && !entry.writable,
-        ).length,
+  const rebuiltInstructions = [];
+  for (const instruction of instructions) {
+    const programIdIndex = renumber(instruction.programIdIndex);
+    if (programIdIndex === null) {
+      return { ok: false, problem: "bad-program-index" };
+    }
+    const accountIndexes: number[] = [];
+    for (const index of instruction.accountIndexes) {
+      const mapped = renumber(index);
+      if (mapped === null) {
+        return { ok: false, problem: "bad-account-index" };
+      }
+      accountIndexes.push(mapped);
+    }
+    rebuiltInstructions.push({
+      programIdIndex,
+      accountIndexes,
+      data: instruction.data,
+    });
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = encodeTransaction(
+      signers.map(() => new Uint8Array(64)),
+      {
+        ...message,
+        header: {
+          numRequiredSignatures: signers.length,
+          numReadonlySignedAccounts: signers.filter((entry) => !entry.writable)
+            .length,
+          numReadonlyUnsignedAccounts: entries.filter(
+            (entry) => !entry.signer && !entry.writable,
+          ).length,
+        },
+        staticKeys: entries.map((entry) => entry.address),
+        instructions: rebuiltInstructions,
       },
-      staticKeys: entries.map((entry) => entry.address),
-      instructions: instructions.map((instruction) => ({
-        programIdIndex: renumber(instruction.programIdIndex),
-        accountIndexes: instruction.accountIndexes.map(renumber),
-        data: instruction.data,
-      })),
-    },
-  );
+    );
+  } catch {
+    return { ok: false, problem: "bad-header" };
+  }
   return { ok: true, bytes };
 }
