@@ -169,6 +169,30 @@ export function readAnswer(answer: unknown): FetchResponse {
   };
 }
 
+interface WhatwgUrl {
+  hash: string;
+  readonly href: string;
+}
+
+interface UrlGlobal {
+  readonly URL: new (url: string) => WhatwgUrl;
+}
+
+/**
+ * A URL normalized by the runtime's WHATWG URL parser, without its fragment,
+ * or null when the text is not a valid URL.
+ */
+function normalizedUrl(raw: string): string | null {
+  try {
+    const { URL: Url } = globalThis as unknown as UrlGlobal;
+    const parsed = new Url(raw);
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A URL as a fetch reports a final URL: without its fragment, and with an
  * empty path written as "/" (https://rpc.example and https://rpc.example/
@@ -244,6 +268,24 @@ async function call(
     );
   }
   if (asFetched(answer.url) !== asFetched(endpoint.url)) {
+    const normalizedAnswer = normalizedUrl(answer.url);
+    const normalizedEndpoint = normalizedUrl(endpoint.url);
+    if (
+      normalizedAnswer !== null &&
+      normalizedEndpoint !== null &&
+      normalizedAnswer === normalizedEndpoint
+    ) {
+      throw new RpcError(
+        "http",
+        `${method}: the final URL was not written exactly as configured`,
+      );
+    }
+    if (normalizedAnswer === null || normalizedEndpoint === null) {
+      throw new RpcError(
+        "http",
+        `${method}: the final URL or configured URL is not a valid URL, so limen could not confirm where the answer came from`,
+      );
+    }
     throw new RpcError(
       "http",
       `${method}: the answer came from another address`,

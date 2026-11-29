@@ -14,6 +14,7 @@ import {
   type Fetch,
   type FetchResponse,
 } from "@limen/preflight";
+import { URL } from "whatwg-url-minimum";
 
 export interface TransactionResponse {
   readonly transaction: string;
@@ -26,6 +27,7 @@ export class RequestError extends Error {
     | "not-json"
     | "no-transaction"
     | "redirected"
+    | "url-not-exact"
     | "no-final-url"
     | "timeout";
   constructor(reason: RequestError["reason"], message: string) {
@@ -38,6 +40,16 @@ const withoutFragment = (url: string): string => {
   const hash = url.indexOf("#");
   return hash < 0 ? url : url.slice(0, hash);
 };
+
+function normalizedUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * POSTs the account to the link. The answer, its body read as text, must
@@ -83,8 +95,11 @@ export async function requestTransaction(
   let response: FetchResponse;
   try {
     response = readAnswer(raw);
-  } catch {
-    throw new RequestError("not-json", "the link did not answer with text");
+  } catch (error) {
+    throw new RequestError(
+      "http",
+      error instanceof Error ? error.message : "the answer could not be read",
+    );
   }
   // fetch follows redirects, and its answer's url is the final URL with no
   // fragment (on Android, the URL OkHttp last requested). Any difference
@@ -92,7 +107,10 @@ export async function requestTransaction(
   // the link itself answered. A 307 or 308 redirect has already resent the
   // POST, account included, to wherever it pointed (README). An answer with
   // no final URL is not called redirected: limen cannot tell where it came
-  // from (the audit of 6c4e64e, Major 9).
+  // from (the audit of 6c4e64e, Major 9). When the final URL and link normalize
+  // to the same WHATWG URL, the refusal states that the final URL was not
+  // written as configured rather than calling it another address (the audit of
+  // 451aa8d, Major 2).
   if (response.url === "") {
     throw new RequestError(
       "no-final-url",
@@ -100,6 +118,24 @@ export async function requestTransaction(
     );
   }
   if (withoutFragment(response.url) !== withoutFragment(link)) {
+    const normalizedResponse = normalizedUrl(response.url);
+    const normalizedLink = normalizedUrl(link);
+    if (
+      normalizedResponse !== null &&
+      normalizedLink !== null &&
+      normalizedResponse === normalizedLink
+    ) {
+      throw new RequestError(
+        "url-not-exact",
+        "the final URL was not written exactly as configured, so limen will not show what it answered",
+      );
+    }
+    if (normalizedResponse === null || normalizedLink === null) {
+      throw new RequestError(
+        "no-final-url",
+        "the final URL or request link is not a valid URL, so limen cannot confirm the answer came from the link and will not show what it answered",
+      );
+    }
     throw new RequestError(
       "redirected",
       "the request was redirected to another address, so limen will not show what it answered",
@@ -114,7 +150,7 @@ export async function requestTransaction(
   if (!response.ok) {
     throw new RequestError(
       "http",
-      response.status === 200
+      response.status >= 200 && response.status <= 299
         ? "the answer was not marked ok, so limen could not tell whether the request succeeded"
         : `the link answered HTTP ${response.status}`,
     );
@@ -140,8 +176,14 @@ export async function requestTransaction(
   }
   const transaction = body.get("transaction");
   const message = body.get("message");
-  if (typeof transaction !== "string" || transaction.length === 0) {
+  if (transaction === undefined || transaction === null || transaction === "") {
     throw new RequestError("no-transaction", "the answer holds no transaction");
+  }
+  if (typeof transaction !== "string") {
+    throw new RequestError(
+      "no-transaction",
+      "the answer's transaction field is not text",
+    );
   }
   return {
     transaction,
@@ -151,7 +193,7 @@ export async function requestTransaction(
 
 /**
  * The text shown on the Stopped step when a request, wallet or signing step
- * fails; an absent or empty message yields "limen could not tell".
+ * fails; an absent, blank or unreadable message yields "limen could not tell".
  */
 export function stoppedReason(error: unknown): string {
   try {
@@ -161,7 +203,7 @@ export function stoppedReason(error: unknown): string {
         : typeof error === "string"
           ? error
           : "";
-    return text.length > 0
+    return text.trim().length > 0
       ? text
       : "limen could not tell why the request stopped";
   } catch {

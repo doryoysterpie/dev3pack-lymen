@@ -104,9 +104,21 @@ describe("re-audit 2, item 7: a redirected request is refused", () => {
       await reasonOf(from("")),
       "no-final-url: the answer gave no final URL, so limen cannot confirm it came from the link and will not show what it answered",
     );
+    // Audit of 451aa8d, Major 2: WHATWG-equivalent URLs keep the exact-text
+    // refusal without claiming another destination.
+    for (const equivalent of [
+      "https://PAY.example/solana-pay?order=7",
+      "https://pay.example:443/solana-pay?order=7",
+      "https://pay.example/a/../solana-pay?order=7",
+    ]) {
+      assert.equal(
+        await reasonOf(from(equivalent)),
+        "url-not-exact: the final URL was not written exactly as configured, so limen will not show what it answered",
+      );
+    }
     assert.equal(
-      await reasonOf(from("https://PAY.example/solana-pay?order=7")),
-      REDIRECTED,
+      await reasonOf(from("not a url")),
+      "no-final-url: the final URL or request link is not a valid URL, so limen cannot confirm the answer came from the link and will not show what it answered",
     );
   });
 
@@ -141,11 +153,54 @@ describe("re-audit 2, item 7: a redirected request is refused", () => {
           "limen was given no request link, so limen could not tell where to ask",
       },
     );
-    for (const blank of [new Error(""), "", null, undefined, {}]) {
+    for (const blank of [
+      new Error(""),
+      new Error("   "),
+      "",
+      "  ",
+      null,
+      undefined,
+      {},
+    ]) {
       assert.equal(
         stoppedReason(blank),
         "limen could not tell why the request stopped",
       );
     }
+    assert.equal(
+      await reasonOf(async () => null as never),
+      "http: the answer is not an object",
+    );
+    assert.equal(
+      await reasonOf(async (url) => ({ ok: true, status: 200, url }) as never),
+      "http: the answer's body is not text",
+    );
+    assert.equal(
+      await reasonOf(async (url) => ({
+        ok: false,
+        status: 201,
+        url,
+        text: "{}",
+      })),
+      "http: the answer was not marked ok, so limen could not tell whether the request succeeded",
+    );
+    assert.equal(
+      await reasonOf(async (url) => ({
+        ok: true,
+        status: 200,
+        url,
+        text: '{"transaction":7}',
+      })),
+      "no-transaction: the answer's transaction field is not text",
+    );
+    assert.equal(
+      await reasonOf(async (url) => ({
+        ok: true,
+        status: 200,
+        url,
+        text: '{"transaction":""}',
+      })),
+      "no-transaction: the answer holds no transaction",
+    );
   });
 });

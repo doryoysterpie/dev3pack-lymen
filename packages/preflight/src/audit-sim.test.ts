@@ -987,7 +987,7 @@ describe("ruling 20a, item 4: every answer comes from the endpoint, with status 
     }
   });
 
-  it("refuses an answer from another URL", async () => {
+  it("refuses an answer from another URL, and distinguishes an equivalent WHATWG URL not written as configured", async () => {
     for (const other of [
       "https://elsewhere.example/",
       "https://rpc.example/other",
@@ -1002,6 +1002,29 @@ describe("ruling 20a, item 4: every answer comes from the endpoint, with status 
         },
       );
     }
+    for (const [configured, finalUrl] of [
+      ["https://rpc.example/", "https://RPC.example/"],
+      ["https://rpc.example/", "https://rpc.example:443/"],
+      ["https://rpc.example/v1", "https://rpc.example/a/../v1"],
+      ["https://RPC.example:443/", "https://rpc.example/"],
+    ] as const) {
+      assert.deepEqual(
+        await run(answered(configured, () => ({ url: finalUrl }))),
+        {
+          status: "not-run",
+          reason:
+            "limen could not confirm devnet: getGenesisHash: the final URL was not written exactly as configured",
+        },
+      );
+    }
+    assert.deepEqual(
+      await run(answered("https://rpc.example/", () => ({ url: "not a url" }))),
+      {
+        status: "not-run",
+        reason:
+          "limen could not confirm devnet: getGenesisHash: the final URL or configured URL is not a valid URL, so limen could not confirm where the answer came from",
+      },
+    );
   });
 
   it("says limen could not confirm where the answer came from when the answer gives no final URL, or no HTTP status", async () => {
