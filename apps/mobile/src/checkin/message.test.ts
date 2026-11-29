@@ -1,6 +1,6 @@
 // E-05 app half: the message bytes the wallet signs are exactly the ones the backend verifies.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -9,7 +9,7 @@ import {
   registrationIdInput,
 } from "./message.ts";
 
-// The same text the backend's test owes (services/api/src/checkin.test.ts on E-05-held, PR #60, 56ed8c6).
+// The same text the backend's test owes (services/api/src/checkin.test.ts on E-05-on-E03, PR #66).
 const OWED =
   "limen check-in v2\nstation: st-front\nsession: day-2\nnonce: AAECAwQFBgcICQoLDA0ODw\nwallet: wallet-alice";
 
@@ -47,16 +47,22 @@ test("a typed registration ID is trimmed, and refused unless 1 to 64 ASCII lette
   }
 });
 
-test("the app check-in README and message test point to backend PR #60, not #45", () => {
+test("the app check-in README and message files point to backend PR #66, not #45 or #60", () => {
   const readme = readFileSync(new URL("./README.md", import.meta.url), "utf8");
   const self = readFileSync(new URL(import.meta.url), "utf8");
-  assert.match(readme, /\(PR #60\)/);
-  assert.doesNotMatch(readme, /#45\b/);
-  assert.match(self, /E-05-held, PR #60/);
-  // Strip this test's own assertion literal before checking the rest of the file.
-  const headerOnly = self.slice(
-    0,
-    self.indexOf('test("the app check-in README'),
-  );
-  assert.doesNotMatch(headerOnly, /#45\b|on E-05,/);
+  assert.match(readme, /\(PR #66\)/);
+  assert.match(self, /E-05-on-E03, PR #66/);
+  const dir = new URL(".", import.meta.url);
+  for (const name of readdirSync(dir)) {
+    const raw = readFileSync(new URL(name, dir), "utf8");
+    const content =
+      name === "message.test.ts"
+        ? raw.slice(0, raw.indexOf('test("the app check-in README'))
+        : raw;
+    assert.doesNotMatch(
+      content,
+      /#45\b|#60\b|E-05-held|on E-05,/,
+      `stale backend PR/branch reference in ${name}`,
+    );
+  }
 });

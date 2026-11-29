@@ -1,5 +1,5 @@
 // The check-in message the wallet signs (E-05, app half). It must match, byte for byte, the
-// text the backend rebuilds to verify the signature (services/api/src/checkin.ts on E-05-held):
+// text the backend rebuilds to verify the signature (services/api/src/checkin.ts on E-05-on-E03, PR #66):
 //
 //   limen check-in v2
 //   station: <station>
