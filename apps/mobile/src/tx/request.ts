@@ -36,6 +36,43 @@ export class RequestError extends Error {
   }
 }
 
+export interface RawFetchResponse {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly url: string;
+  text(): Promise<string>;
+}
+
+export type RawFetch = (
+  url: string,
+  init: Parameters<Fetch>[1],
+) => Promise<RawFetchResponse>;
+
+/**
+ * Wraps a runtime fetch into @limen/preflight's plain-data Fetch. A rejection
+ * before headers arrive propagates so callers report an unreachable host; a
+ * failure while reading the arrived response body resolves with
+ * bodyReadFailed: true so callers report an incomplete answer instead.
+ */
+export function plainFetch(rawFetch: RawFetch): Fetch {
+  return async (url, init) => {
+    const response = await rawFetch(url, init);
+    try {
+      const { ok, status, url: finalUrl } = response;
+      const text = await response.text();
+      return { ok, status, url: finalUrl, text };
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        url: "",
+        text: "",
+        bodyReadFailed: true,
+      };
+    }
+  };
+}
+
 const withoutFragment = (url: string): string => {
   const hash = url.indexOf("#");
   return hash < 0 ? url : url.slice(0, hash);
@@ -100,6 +137,9 @@ export async function requestTransaction(
       "http",
       error instanceof Error ? error.message : "the answer could not be read",
     );
+  }
+  if (response.bodyReadFailed === true) {
+    throw new RequestError("http", "limen could not read a complete answer");
   }
   // fetch follows redirects, and its answer's url is the final URL with no
   // fragment (on Android, the URL OkHttp last requested). Any difference

@@ -19,7 +19,11 @@ import {
 import { SOLANA_RPC_URL } from "../config.ts";
 import type { CardText } from "../pay/card-text.ts";
 import { linkHost, transactionCardText } from "../tx/card-text.ts";
-import { requestTransaction, stoppedReason } from "../tx/request.ts";
+import {
+  plainFetch,
+  requestTransaction,
+  stoppedReason,
+} from "../tx/request.ts";
 import {
   connectWallet,
   signAndSend,
@@ -40,16 +44,10 @@ type Step =
   | { readonly kind: "error"; readonly message: string };
 
 // The runtime's fetch, its answer handed on as plain data with the body read
-// as text, so neither the package nor the request code calls a method on it.
-const appFetch: Fetch = async (url, init) => {
-  const response = await fetch(url, init);
-  return {
-    ok: response.ok,
-    status: response.status,
-    url: response.url,
-    text: await response.text(),
-  };
-};
+// as text, so neither the package nor the request code calls a method on it; a
+// body-read failure after headers arrive is marked rather than called
+// unreachable (the audit of 451aa8d, Major 3).
+const appFetch: Fetch = plainFetch((url, init) => fetch(url, init));
 const endpoint: RpcEndpoint = { url: SOLANA_RPC_URL, fetch: appFetch };
 
 /**

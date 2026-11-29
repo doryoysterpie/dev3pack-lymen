@@ -37,6 +37,8 @@ export interface FetchResponse {
   /** The URL the answer came from, after any redirect. */
   readonly url: string;
   readonly text: string;
+  /** True when the headers arrived and reading the response body failed. */
+  readonly bodyReadFailed?: boolean;
 }
 
 export type Fetch = (
@@ -144,27 +146,51 @@ export function withTimeout<T>(
 }
 
 /**
- * A fetch's answer as fresh plain data. Only the four fields are read; an
- * answer without its body as text is refused.
+ * A fetch's answer as fresh plain data. Only the known fields are read; an
+ * answer without its body as text is refused unless bodyReadFailed or a null
+ * text marks a body read that failed after headers arrived.
  */
 export function readAnswer(answer: unknown): FetchResponse {
   if (typeof answer !== "object" || answer === null) {
     throw new RpcError("shape", "the answer is not an object");
   }
-  const { ok, status, url, text } = answer as Record<string, unknown>;
+  let ok: unknown;
+  let status: unknown;
+  let url: unknown;
+  let text: unknown;
+  let bodyReadFailed: unknown;
+  try {
+    ({ ok, status, url, text, bodyReadFailed } = answer as Record<
+      string,
+      unknown
+    >);
+  } catch {
+    throw new RpcError("shape", "the answer could not be read");
+  }
+  const cleanStatus =
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+      ? status
+      : 0;
+  const cleanUrl = typeof url === "string" ? url : "";
+  if (bodyReadFailed === true || text === null) {
+    return {
+      ok: ok === true,
+      status: cleanStatus,
+      url: cleanUrl,
+      text: "",
+      bodyReadFailed: true,
+    };
+  }
   if (typeof text !== "string") {
     throw new RpcError("shape", "the answer's body is not text");
   }
   return {
     ok: ok === true,
-    status:
-      typeof status === "number" &&
-      Number.isInteger(status) &&
-      status >= 100 &&
-      status <= 599
-        ? status
-        : 0,
-    url: typeof url === "string" ? url : "",
+    status: cleanStatus,
+    url: cleanUrl,
     text,
   };
 }
@@ -241,6 +267,12 @@ async function call(
       : new RpcError("http", `${method}: the endpoint could not be reached`);
   }
   const answer = readAnswer(received);
+  if (answer.bodyReadFailed === true) {
+    throw new RpcError(
+      "http",
+      `${method}: limen could not read a complete answer`,
+    );
+  }
   // Provenance (the owner's ruling 20a; the audit of ac1ce67, Major 2): only
   // a 200 answer from the endpoint itself is evidence. A fetch follows
   // redirects, and its answer's url is the final one, so an answer from

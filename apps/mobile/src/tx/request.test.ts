@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
-import type { Fetch } from "@limen/preflight";
+import { preflight, type Fetch } from "@limen/preflight";
 
-import { requestTransaction, RequestError, stoppedReason } from "./request.ts";
+import {
+  plainFetch,
+  requestTransaction,
+  RequestError,
+  stoppedReason,
+} from "./request.ts";
 
 const LINK = "https://pay.example/solana-pay?order=7";
 const ACCOUNT = "3vMQ3uubVTa1BQf9cQE5FETCDhSP5ZbLjfv87zvvMe7p";
@@ -202,5 +208,68 @@ describe("re-audit 2, item 7: a redirected request is refused", () => {
       })),
       "no-transaction: the answer holds no transaction",
     );
+  });
+});
+
+describe("the audit of 451aa8d, Major 3: body-read failure after headers arrive", () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL("../../../../fixtures/tx/e09-transactions.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    readonly user: string;
+    readonly cases: readonly { readonly transaction: string }[];
+  };
+
+  it("keeps could not be reached when fetch rejects before a response, and reports an incomplete answer when body reading fails", async () => {
+    const beforeHeaders = plainFetch(async () => {
+      throw new TypeError("DNS lookup failed");
+    });
+    assert.equal(
+      await reasonOf(beforeHeaders),
+      "http: the link could not be reached",
+    );
+
+    const bodyFailed = plainFetch(async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      text: async () => {
+        throw new TypeError("terminated");
+      },
+    }));
+    assert.equal(
+      await reasonOf(bodyFailed),
+      "http: limen could not read a complete answer",
+    );
+
+    const rpcUnreachable = await preflight(
+      { url: "https://rpc.example/", fetch: beforeHeaders },
+      fixture.cases[0].transaction,
+      fixture.user,
+    );
+    assert.equal(rpcUnreachable.kind, "ready");
+    if (rpcUnreachable.kind === "ready") {
+      assert.deepEqual(rpcUnreachable.simulation, {
+        status: "not-run",
+        reason:
+          "limen could not confirm devnet: getGenesisHash: the endpoint could not be reached",
+      });
+    }
+
+    const rpcBodyFailed = await preflight(
+      { url: "https://rpc.example/", fetch: bodyFailed },
+      fixture.cases[0].transaction,
+      fixture.user,
+    );
+    assert.equal(rpcBodyFailed.kind, "ready");
+    if (rpcBodyFailed.kind === "ready") {
+      assert.deepEqual(rpcBodyFailed.simulation, {
+        status: "not-run",
+        reason:
+          "limen could not confirm devnet: getGenesisHash: limen could not read a complete answer",
+      });
+    }
   });
 });

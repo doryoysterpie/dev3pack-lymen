@@ -1077,6 +1077,60 @@ describe("ruling 20a, item 4: every answer comes from the endpoint, with status 
       status: "not-run",
       reason: "not an RPC endpoint",
     });
+    for (const incomplete of [
+      { ok: true, status: 200, url: "https://rpc.example/", text: null },
+      {
+        ok: true,
+        status: 200,
+        url: "https://rpc.example/",
+        text: "",
+        bodyReadFailed: true,
+      },
+    ]) {
+      assert.deepEqual(
+        await run({
+          url: "https://rpc.example/",
+          fetch: async () => incomplete as never,
+        }),
+        {
+          status: "not-run",
+          reason:
+            "limen could not confirm devnet: getGenesisHash: limen could not read a complete answer",
+        },
+      );
+    }
+    const simBodyFailed: RpcEndpoint = {
+      url: "https://rpc.example/",
+      fetch: async (url, init) =>
+        init.body.includes("simulateTransaction")
+          ? ({
+              ok: true,
+              status: 200,
+              url,
+              text: "",
+              bodyReadFailed: true,
+            } as never)
+          : { ...(await base.fetch(url, init)), url },
+    };
+    assert.deepEqual(await run(simBodyFailed), {
+      status: "not-run",
+      reason: "simulateTransaction: limen could not read a complete answer",
+    });
+    assert.deepEqual(
+      await run({
+        url: "https://rpc.example/",
+        fetch: async () =>
+          Object.defineProperty({}, "text", {
+            get() {
+              throw new Error("spoofed getter text");
+            },
+          }) as never,
+      }),
+      {
+        status: "not-run",
+        reason: "limen could not confirm devnet: the answer could not be read",
+      },
+    );
   });
 
   it("reads an answer from the endpoint, an empty path written as /", async () => {
