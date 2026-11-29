@@ -13,6 +13,10 @@
 
 import { CHECKIN_MESSAGES, postCheckin, type CheckinResult } from "./client.ts";
 import { parseApiUrl } from "./config.ts";
+import {
+  DEVELOPMENT_BUILD_REQUIRED_MESSAGE,
+  isMissingDevelopmentBuildError,
+} from "./dev-build.ts";
 import type { HttpFetch } from "./http.ts";
 import { checkinMessageBytes, registrationIdInput } from "./message.ts";
 import { verifyStationQrOnDevice, type Ed25519Verify } from "./station-qr.ts";
@@ -69,6 +73,7 @@ export type PreparedCheckin =
 export const FLOW_MESSAGES = {
   no_server:
     "This build has no check-in server. Set EXPO_PUBLIC_API_URL when building the app.",
+  development_build_required: DEVELOPMENT_BUILD_REQUIRED_MESSAGE,
   wallet_not_connected:
     "The wallet did not connect. Nothing was signed or sent.",
   wallet_declined:
@@ -129,7 +134,13 @@ export async function prepareCheckin(
   let account: WalletAccount;
   try {
     account = await deps.signer.connect();
-  } catch {
+  } catch (err) {
+    if (isMissingDevelopmentBuildError(err)) {
+      return refuse(
+        "development_build_required",
+        FLOW_MESSAGES.development_build_required,
+      );
+    }
     return refuse("wallet_not_connected", FLOW_MESSAGES.wallet_not_connected);
   }
   const bytes = checkinMessageBytes({
@@ -150,7 +161,13 @@ export async function prepareCheckin(
       let signature: Uint8Array;
       try {
         signature = await deps.signer.sign(account, bytes);
-      } catch {
+      } catch (err) {
+        if (isMissingDevelopmentBuildError(err)) {
+          return refuse(
+            "development_build_required",
+            FLOW_MESSAGES.development_build_required,
+          );
+        }
         return refuse("wallet_declined", FLOW_MESSAGES.wallet_declined);
       }
       return postCheckin(deps.fetchFn, apiBase, {

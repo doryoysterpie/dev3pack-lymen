@@ -73,6 +73,7 @@ export function CheckinPanel({ qr }: { readonly qr: string }) {
       postReturned =
         outcome.ok ||
         (outcome.error !== "wallet_declined" &&
+          outcome.error !== "development_build_required" &&
           outcome.error !== "station_qr_expired" &&
           outcome.error !== "station_qr_invalid" &&
           outcome.error !== "station_qr_unchecked");
