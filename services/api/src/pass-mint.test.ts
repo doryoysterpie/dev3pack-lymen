@@ -44,6 +44,7 @@ import {
 } from "./pass-mint.ts";
 import {
   accountInfoResult,
+  multipleAccountsResult,
   sendAnswers,
   withDevnetStub,
   type RpcAnswer,
@@ -391,6 +392,7 @@ test("every request mintPass, passMintState and revokePass send goes to the devn
       getGenesisHash: DEVNET_GENESIS_HASH,
       getMinimumBalanceForRentExemption: 4_181_760,
       getAccountInfo: accountInfoResult(null),
+      getMultipleAccounts: multipleAccountsResult([null, null]),
       ...sendAnswers("5".repeat(88)),
     }),
     async (calls) => {
@@ -407,6 +409,10 @@ test("every request mintPass, passMintState and revokePass send goes to the devn
         ],
       );
       assert.equal(await passMintState(mint.publicKey, holder), "absent");
+      assert.deepEqual(
+        calls.slice(6).map((c) => c.method),
+        ["getGenesisHash", "getMultipleAccounts"],
+      );
       await revokePass(organizer, mint.publicKey, holder);
       assert.ok(calls.length > 5);
       for (const call of calls) {
@@ -563,7 +569,7 @@ function tokenAccountData(
   return data;
 }
 
-/** getAccountInfo answers from `accounts`, failing for the addresses in `failing`. */
+/** getMultipleAccounts answers from `accounts`, failing when any requested address is in `failing`. */
 const accountsAnswer =
   (
     accounts: ReadonlyMap<string, Buffer>,
@@ -571,38 +577,95 @@ const accountsAnswer =
   ): RpcAnswer =>
   (method, params) => {
     if (method === "getGenesisHash") return DEVNET_GENESIS_HASH;
-    if (method !== "getAccountInfo")
+    if (method !== "getMultipleAccounts")
       throw new Error(`unexpected method ${method}`);
-    const address = String(params[0]);
-    if (failing.has(address)) throw new Error("node is unhealthy");
-    const data = accounts.get(address);
-    return accountInfoResult(
-      data === undefined
-        ? null
-        : { owner: TOKEN_2022_PROGRAM_ID.toBase58(), data },
+    const keys = (params[0] as readonly unknown[]).map(String);
+    for (const address of keys) {
+      if (failing.has(address)) throw new Error("node is unhealthy");
+    }
+    return multipleAccountsResult(
+      keys.map((address) => {
+        const data = accounts.get(address);
+        return data === undefined
+          ? null
+          : { owner: TOKEN_2022_PROGRAM_ID.toBase58(), data };
+      }),
     );
   };
 
-test("passMintState says minted only for the holder's one token of that mint; any other initialized Token-2022 mint or unheld token account there is unheld, and a failed request is an error", async () => {
+test("passMintState reads mint and holder token account in one getMultipleAccounts call: minted for supply 1 and amount 1, revoked only when holder account is present with amount 0 on a burned mint, unheld otherwise, and errors propagate", async () => {
   const passMint = Keypair.generate().publicKey;
   const account = passTokenAccount(passMint, holder);
   const accounts = new Map([
     [passMint.toBase58(), mintData(1n)],
     [account.toBase58(), tokenAccountData(passMint, holder, 1n)],
   ]);
-  await withDevnetStub(accountsAnswer(accounts), async () =>
-    assert.equal(await passMintState(passMint, holder), "minted"),
+  await withDevnetStub(accountsAnswer(accounts), async (calls) => {
+    assert.equal(await passMintState(passMint, holder), "minted");
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["getGenesisHash", "getMultipleAccounts"],
+    );
+    assert.deepEqual(calls[1]?.params[0], [
+      passMint.toBase58(),
+      account.toBase58(),
+    ]);
+  });
+  // Genuine burn: mint initialized with supply 0, decimals 0, and holder's token account present
+  // with amount 0 -> revoked.
+  const burnedAccounts = new Map([
+    [passMint.toBase58(), mintData(0n)],
+    [account.toBase58(), tokenAccountData(passMint, holder, 0n)],
+  ]);
+  await withDevnetStub(accountsAnswer(burnedAccounts), async () =>
+    assert.equal(await passMintState(passMint, holder), "revoked"),
   );
-  // At the holder's address, a token of another mint, or another owner's; a mint with decimals;
-  // and the pass burned to a supply of 0.
-  for (const [address, data] of [
-    [account, tokenAccountData(Keypair.generate().publicKey, holder, 1n)],
-    [account, tokenAccountData(passMint, Keypair.generate().publicKey, 1n)],
-    [passMint, mintData(1n, 6)],
-    [passMint, mintData(0n)],
-  ] as const) {
-    const changed = new Map(accounts).set(address.toBase58(), data);
-    await withDevnetStub(accountsAnswer(changed), async () =>
+  // Missing holder account (whether supply is 1 or 0): unheld, never revoked.
+  for (const supply of [1n, 0n]) {
+    const missingHolder = new Map([[passMint.toBase58(), mintData(supply)]]);
+    await withDevnetStub(accountsAnswer(missingHolder), async () =>
+      assert.equal(await passMintState(passMint, holder), "unheld"),
+    );
+  }
+  // Uninitialized holder token account (all zero bytes, amount 0), wrong mint, wrong owner,
+  // wrong decimals (even with amount 0), or mismatched supply/amount: all unheld, never revoked.
+  for (const variant of [
+    new Map([
+      [passMint.toBase58(), mintData(0n)],
+      [account.toBase58(), Buffer.alloc(ACCOUNT_SIZE)],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(0n)],
+      [
+        account.toBase58(),
+        tokenAccountData(Keypair.generate().publicKey, holder, 0n),
+      ],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(0n)],
+      [
+        account.toBase58(),
+        tokenAccountData(passMint, Keypair.generate().publicKey, 0n),
+      ],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(0n, 6)],
+      [account.toBase58(), tokenAccountData(passMint, holder, 0n)],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(1n, 6)],
+      [account.toBase58(), tokenAccountData(passMint, holder, 1n)],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(1n)],
+      [account.toBase58(), tokenAccountData(passMint, holder, 0n)],
+    ]),
+    new Map([
+      [passMint.toBase58(), mintData(0n)],
+      [account.toBase58(), tokenAccountData(passMint, holder, 1n)],
+    ]),
+  ]) {
+    await withDevnetStub(accountsAnswer(variant), async () =>
       assert.equal(await passMintState(passMint, holder), "unheld"),
     );
   }
@@ -625,7 +688,7 @@ test("passMintState says minted only for the holder's one token of that mint; an
   );
   assert.doesNotMatch(occupiedErr.message, /did not make|foreign/i);
 
-  // passMintState's doc comment explains unheld covers mismatched decimals and wrong owner, not only a burn.
+  // passMintState's doc comment explains unheld covers missing holder account, mismatched decimals and wrong owner.
   const source = readFileSync(
     new URL("./pass-mint.ts", import.meta.url),
     "utf8",

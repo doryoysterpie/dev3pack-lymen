@@ -37,7 +37,7 @@ import {
   passTokenAccount,
 } from "./pass-mint.ts";
 import {
-  accountInfoResult,
+  multipleAccountsResult,
   withDevnetStub,
   type RpcAnswer,
 } from "./rpc-stub.ts";
@@ -278,15 +278,20 @@ const svmAnswer =
   (svm: LiteSVM): RpcAnswer =>
   (method, params) => {
     if (method === "getGenesisHash") return DEVNET_GENESIS_HASH;
-    if (method !== "getAccountInfo")
+    if (method !== "getMultipleAccounts")
       throw new Error(`unexpected method ${method}`);
-    const info = svm.getAccount(new PublicKey(String(params[0])));
-    return accountInfoResult(
-      info === null ? null : { owner: info.owner.toBase58(), data: info.data },
+    const keys = params[0] as readonly unknown[];
+    return multipleAccountsResult(
+      keys.map((key) => {
+        const info = svm.getAccount(new PublicKey(String(key)));
+        return info === null
+          ? null
+          : { owner: info.owner.toBase58(), data: info.data };
+      }),
     );
   };
 
-test("in-process SVM: passMintState reads a pass as absent, minted to its holder, or unheld once burned", async () => {
+test("in-process SVM: passMintState reads a pass in one getMultipleAccounts call as absent, minted to its holder, unheld when the holder account is missing, or revoked once burned", async () => {
   const { svm, organizer, mint, holder } = setup();
   await withDevnetStub(svmAnswer(svm), async () => {
     assert.equal(
@@ -298,7 +303,8 @@ test("in-process SVM: passMintState reads a pass as absent, minted to its holder
       await passMintState(mint, Keypair.generate().publicKey),
       "unheld",
     );
-    // Burned by the organizer as permanent delegate: the mint is still there, with a supply of 0.
+    // Burned by the organizer as permanent delegate: the mint has supply 0 and the holder's token
+    // account is present with amount 0, so the one read establishes revoked.
     const burned = send(
       svm,
       organizer,
@@ -311,7 +317,7 @@ test("in-process SVM: passMintState reads a pass as absent, minted to its holder
     );
     assert.ok(!(burned instanceof FailedTransactionMetadata));
     assert.notEqual(svm.getAccount(mint), null);
-    assert.equal(await passMintState(mint, holder.publicKey), "unheld");
+    assert.equal(await passMintState(mint, holder.publicKey), "revoked");
   });
 });
 

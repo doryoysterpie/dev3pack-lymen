@@ -80,6 +80,28 @@ export function accountInfoResult(
   };
 }
 
+/**
+ * getMultipleAccounts's answer for a list of accounts in one context slot: each entry is either
+ * null (missing) or an account info value as getAccountInfo returns one.
+ */
+export function multipleAccountsResult(
+  accounts: readonly ({
+    readonly owner: string;
+    readonly data: Uint8Array;
+    readonly lamports?: number;
+  } | null)[],
+  slot = 1,
+) {
+  return {
+    context: { slot },
+    value: accounts.map((account) =>
+      account === null
+        ? null
+        : accountInfoResult(account, account.lamports).value,
+    ),
+  };
+}
+
 /** The answers a transaction's send needs: a blockhash, the send, and a confirmed status. */
 export function sendAnswers(signature: string) {
   return {

@@ -7,7 +7,11 @@ import { FailedTransactionMetadata, type LiteSVM } from "litesvm";
 
 import { encodeBase58 } from "./base58.ts";
 import { DEVNET_GENESIS_HASH } from "./pass-mint.ts";
-import { accountInfoResult, type RpcAnswer } from "./rpc-stub.ts";
+import {
+  accountInfoResult,
+  multipleAccountsResult,
+  type RpcAnswer,
+} from "./rpc-stub.ts";
 
 export function svmRpc(svm: LiteSVM): RpcAnswer {
   return (method, params) => {
@@ -21,6 +25,21 @@ export function svmRpc(svm: LiteSVM): RpcAnswer {
             ? null
             : { owner: info.owner.toBase58(), data: info.data },
           info === null ? undefined : Number(info.lamports),
+        );
+      }
+      case "getMultipleAccounts": {
+        const keys = params[0] as readonly unknown[];
+        return multipleAccountsResult(
+          keys.map((key) => {
+            const info = svm.getAccount(new PublicKey(String(key)));
+            return info === null
+              ? null
+              : {
+                  owner: info.owner.toBase58(),
+                  data: info.data,
+                  lamports: Number(info.lamports),
+                };
+          }),
         );
       }
       case "getMinimumBalanceForRentExemption":

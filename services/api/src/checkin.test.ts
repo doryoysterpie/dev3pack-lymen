@@ -56,7 +56,12 @@ import {
   passAccountLen,
   passTokenAccount,
 } from "./pass-mint.ts";
-import { accountInfoResult, sendAnswers, withDevnetStub } from "./rpc-stub.ts";
+import {
+  accountInfoResult,
+  multipleAccountsResult,
+  sendAnswers,
+  withDevnetStub,
+} from "./rpc-stub.ts";
 import { svmRpc } from "./rpc-svm.ts";
 import {
   bindRegistration,
@@ -313,8 +318,9 @@ function mintDouble() {
   let next: "ok" | "fail" | "land-then-fail" = "ok";
   let confirmation: (() => Promise<void>) | null = null;
   let landing: (() => Promise<void>) | null = null;
-  // Addresses an account limen did not make occupies.
+  // Addresses an account limen did not make occupies, and passes burned as permanent delegate.
   const occupied = new Set<string>();
+  const revoked = new Set<string>();
   const minter: PassMinter = {
     async mint(wallet, seed, details) {
       const mint = mintAddressFromSeed(seed);
@@ -322,7 +328,8 @@ function mintDouble() {
       const mode = next;
       next = "ok";
       if (mode === "fail") throw new Error("devnet unavailable");
-      if (occupied.has(mint)) throw new MintAddressOccupied(mint);
+      if (occupied.has(mint) || revoked.has(mint))
+        throw new MintAddressOccupied(mint);
       if (landing !== null) await landing();
       if (chain.has(mint)) throw new Error("account already in use");
       chain.set(mint, wallet);
@@ -333,6 +340,7 @@ function mintDouble() {
     },
     async state(wallet, mint) {
       if (occupied.has(mint)) return "occupied";
+      if (revoked.has(mint)) return "revoked";
       const holder = chain.get(mint);
       if (holder === undefined) return "absent";
       return holder === wallet ? "minted" : "unheld";
@@ -342,6 +350,7 @@ function mintDouble() {
     calls,
     chain,
     occupied,
+    revoked,
     failNextMint: () => {
       next = "fail";
     },
@@ -826,7 +835,7 @@ test("a reservation left with no pass, as after a crash before the mint was sent
   );
 });
 
-test("a pending check-in whose mint address holds a pass the wallet does not hold is recorded revoked: 409 pass_revoked, nothing minted, now and later", async () => {
+test("a pending check-in is recorded revoked only when state establishes revoked; an unheld read leaves the row pending and retryable", async () => {
   const { db, deps, alice, bob, minting } = setup();
   const mint = passAddress("day-2", "LMN-0001");
   minting.failNextMint();
@@ -834,8 +843,18 @@ test("a pending check-in whose mint address holds a pass the wallet does not hol
     (await checkInAt(deps, request(alice, "LMN-0001"), T + 5)).status,
     502,
   );
-  // An account is at the address, so a pass was issued there, but the wallet does not hold it.
+  // An unheld state (for example a missing holder token account) does not establish revoked:
+  // it answers 502 mint_failed and leaves the row pending and retryable.
   minting.chain.set(mint, bob.address);
+  assert.deepEqual(await retryAt(deps, alice, T + 10), {
+    status: 502,
+    body: { error: "mint_failed" },
+  });
+  assert.deepEqual(mintRows(db), [{ mint, mint_status: "pending" }]);
+
+  // Once the chain read positively establishes revoked, the row becomes revoked forever.
+  minting.chain.delete(mint);
+  minting.revoked.add(mint);
   for (const at of [T + 12, T + 20])
     assert.deepEqual(await retryAt(deps, alice, at), {
       status: 409,
@@ -886,15 +905,20 @@ function chainWithPass(alice: Wallet, burned: boolean): LiteSVM {
   return svm;
 }
 
-/** Devnet's JSON-RPC answered from litesvm: devnet's genesis hash, and accounts as litesvm holds them. */
+/** Devnet's JSON-RPC answered from litesvm in one getMultipleAccounts call (never getAccountInfo). */
 const chainAnswer =
   (svm: LiteSVM) => (method: string, params: readonly unknown[]) => {
     if (method === "getGenesisHash") return DEVNET_GENESIS_HASH;
-    if (method !== "getAccountInfo")
+    if (method !== "getMultipleAccounts")
       throw new Error(`unexpected method ${method}`);
-    const info = svm.getAccount(new PublicKey(String(params[0])));
-    return accountInfoResult(
-      info === null ? null : { owner: info.owner.toBase58(), data: info.data },
+    const keys = params[0] as readonly unknown[];
+    return multipleAccountsResult(
+      keys.map((key) => {
+        const info = svm.getAccount(new PublicKey(String(key)));
+        return info === null
+          ? null
+          : { owner: info.owner.toBase58(), data: info.data };
+      }),
     );
   };
 
@@ -1023,6 +1047,157 @@ test("recovery decides from the reservation's derived mint in the in-process VM:
   }
 });
 
+test("recovery establishes terminal states from one getMultipleAccounts read: a lagging second RPC read or a missing holder account never marks a pass revoked and leaves the row pending and retryable, while a genuine burn records revoked", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "limen-checkin-"));
+  const keyPath = join(dir, "organizer.json");
+  writeFileSync(keyPath, JSON.stringify(RFC_KEYPAIR));
+  try {
+    // 1. Lagging-read case: Alice's pass has landed in LiteSVM (slot 100), while a lagging RPC
+    // backend behind the load balancer is still at slot 99 (before the mint landed). Whether the
+    // first account read hits slot 100 and the second hits slot 99, or vice versa, the row is
+    // never marked revoked and converges to done.
+    for (const firstCaughtUp of [true, false]) {
+      const { db, deps, alice } = setup();
+      const mint = passAddress("day-2", "LMN-0001");
+      assert.equal(
+        deps.registrations.bind("LMN-0001", alice.address, T).ok,
+        true,
+      );
+      db.prepare(
+        "INSERT INTO checkins (session_id, station_id, reg_hash, wallet, station_nonce, mint, mint_status, created_at) VALUES ('day-2', 'st-front', ?, ?, 'n', ?, 'pending', ?)",
+      ).run(regHashOf("LMN-0001"), alice.address, mint, T);
+      const caughtUpSvm = chainWithPass(alice, false);
+      const laggingSvm = new LiteSVM();
+      let accountReads = 0;
+      const minter = devnetMinter(loadOrganizerKey(keyPath));
+      await withDevnetStub(
+        (method, params) => {
+          if (method === "getGenesisHash") return DEVNET_GENESIS_HASH;
+          if (method === "getAccountInfo" || method === "getMultipleAccounts") {
+            accountReads += 1;
+            const useCaughtUp = firstCaughtUp
+              ? accountReads !== 2
+              : accountReads >= 2;
+            const activeSvm = useCaughtUp ? caughtUpSvm : laggingSvm;
+            return svmRpc(activeSvm)(method, params);
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+        async (calls) => {
+          const first = await retryAt({ ...deps, minter }, alice, T + 12);
+          if (firstCaughtUp) {
+            // One getMultipleAccounts call hit the caught-up slot whole; no second read ran.
+            assert.equal(first.status, 201, JSON.stringify(first.body));
+            assert.equal(first.body.signature, null);
+            assert.deepEqual(
+              calls.map((c) => c.method),
+              ["getGenesisHash", "getMultipleAccounts"],
+            );
+            assert.deepEqual(mintRows(db), [{ mint, mint_status: "done" }]);
+          } else {
+            // Read 1 (getMultipleAccounts) hit the lagging slot (absent); read 2 (mintPass's
+            // getAccountInfo) hit the caught-up slot (occupied -> 502, pending); the next retry
+            // reads the caught-up slot whole and records done.
+            assert.deepEqual(first, {
+              status: 502,
+              body: { error: "mint_address_occupied" },
+            });
+            assert.deepEqual(mintRows(db), [{ mint, mint_status: "pending" }]);
+            const second = await retryAt({ ...deps, minter }, alice, T + 15);
+            assert.equal(second.status, 201, JSON.stringify(second.body));
+            assert.deepEqual(mintRows(db), [{ mint, mint_status: "done" }]);
+          }
+        },
+      );
+    }
+
+    // 2. Missing holder account: even when a single getMultipleAccounts response returns an
+    // initialized Token-2022 mint (whether supply 1 or supply 0) alongside a null holder token
+    // account, recovery answers 502 mint_failed, leaves the row pending, and succeeds once the
+    // holder token account is present with amount 1.
+    for (const burnedMintOnly of [false, true]) {
+      const { db, deps, alice } = setup();
+      const mint = passAddress("day-2", "LMN-0001");
+      assert.equal(
+        deps.registrations.bind("LMN-0001", alice.address, T).ok,
+        true,
+      );
+      db.prepare(
+        "INSERT INTO checkins (session_id, station_id, reg_hash, wallet, station_nonce, mint, mint_status, created_at) VALUES ('day-2', 'st-front', ?, ?, 'n', ?, 'pending', ?)",
+      ).run(regHashOf("LMN-0001"), alice.address, mint, T);
+      const mintedSvm = chainWithPass(alice, false);
+      const sourceSvm = burnedMintOnly ? chainWithPass(alice, true) : mintedSvm;
+      const mintAccountInfo = sourceSvm.getAccount(new PublicKey(mint))!;
+      let hideHolderAccount = true;
+      const minter = devnetMinter(loadOrganizerKey(keyPath));
+      await withDevnetStub(
+        (method, params) => {
+          if (method === "getGenesisHash") return DEVNET_GENESIS_HASH;
+          if (method !== "getMultipleAccounts")
+            throw new Error(`unexpected ${method}`);
+          if (hideHolderAccount) {
+            return multipleAccountsResult([
+              {
+                owner: mintAccountInfo.owner.toBase58(),
+                data: mintAccountInfo.data,
+              },
+              null,
+            ]);
+          }
+          return chainAnswer(mintedSvm)(method, params);
+        },
+        async () => {
+          const incomplete = await retryAt({ ...deps, minter }, alice, T + 12);
+          assert.deepEqual(incomplete, {
+            status: 502,
+            body: { error: "mint_failed" },
+          });
+          assert.deepEqual(mintRows(db), [{ mint, mint_status: "pending" }]);
+          hideHolderAccount = false;
+          const recovered = await retryAt({ ...deps, minter }, alice, T + 18);
+          assert.equal(recovered.status, 201);
+          assert.equal(recovered.body.signature, null);
+          assert.deepEqual(mintRows(db), [{ mint, mint_status: "done" }]);
+        },
+      );
+    }
+
+    // 3. Genuine burn: one getMultipleAccounts read shows the initialized mint with supply 0 and
+    // the holder's token account present with amount 0 -> recorded revoked forever.
+    {
+      const { db, deps, alice } = setup();
+      const mint = passAddress("day-2", "LMN-0001");
+      assert.equal(
+        deps.registrations.bind("LMN-0001", alice.address, T).ok,
+        true,
+      );
+      db.prepare(
+        "INSERT INTO checkins (session_id, station_id, reg_hash, wallet, station_nonce, mint, mint_status, created_at) VALUES ('day-2', 'st-front', ?, ?, 'n', ?, 'pending', ?)",
+      ).run(regHashOf("LMN-0001"), alice.address, mint, T);
+      const burnedSvm = chainWithPass(alice, true);
+      const minter = devnetMinter(loadOrganizerKey(keyPath));
+      await withDevnetStub(chainAnswer(burnedSvm), async (calls) => {
+        assert.deepEqual(await retryAt({ ...deps, minter }, alice, T + 12), {
+          status: 409,
+          body: { error: "pass_revoked" },
+        });
+        assert.deepEqual(mintRows(db), [{ mint, mint_status: "revoked" }]);
+        assert.deepEqual(
+          calls.map((c) => c.method),
+          ["getGenesisHash", "getMultipleAccounts"],
+        );
+        assert.deepEqual(await retryAt({ ...deps, minter }, alice, T + 20), {
+          status: 409,
+          body: { error: "pass_revoked" },
+        });
+        assert.equal(calls.length, 2, "revoked row is not read again");
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a pending check-in recorded under another PASS_MINT_SECRET answers 502, mints nothing and stays pending", async () => {
   const { db, deps, alice, minting } = setup();
   minting.failNextMint();
@@ -1132,9 +1307,13 @@ test("two concurrent requests through devnetMinter where the winner's pass lands
     await withDevnetStub(
       async (method, params) => {
         // Call 1 is the winner's mintPass getAccountInfo(mint); call 2 is the loser's
-        // passMintState getAccountInfo(mint) (still empty); call 3 is the loser's mintPass
-        // getAccountInfo(mint), held until the winner's transaction has landed in LiteSVM.
-        if (method === "getAccountInfo" && String(params[0]) === mint) {
+        // passMintState getMultipleAccounts([mint, ata]) (still empty); call 3 is the loser's
+        // mintPass getAccountInfo(mint), held until the winner's transaction has landed in LiteSVM.
+        const readsMint =
+          (method === "getAccountInfo" && String(params[0]) === mint) ||
+          (method === "getMultipleAccounts" &&
+            (params[0] as readonly unknown[])[0] === mint);
+        if (readsMint) {
           mintAccountReads += 1;
           if (mintAccountReads === 3) await waitForWinner;
         }
@@ -2058,6 +2237,7 @@ test("after a restart that left a check-in pending, the minter's first use is th
         const answers: Record<string, unknown> = {
           getGenesisHash: DEVNET_GENESIS_HASH,
           getAccountInfo: accountInfoResult(null),
+          getMultipleAccounts: multipleAccountsResult([null, null]),
           getMinimumBalanceForRentExemption: 4_181_760,
           ...sendAnswers("5".repeat(88)),
         };
@@ -2071,7 +2251,7 @@ test("after a restart that left a check-in pending, the minter's first use is th
           calls.map((c) => c.method),
           [
             "getGenesisHash",
-            "getAccountInfo",
+            "getMultipleAccounts",
             "getGenesisHash",
             "getAccountInfo",
             "getMinimumBalanceForRentExemption",

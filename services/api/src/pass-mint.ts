@@ -23,10 +23,10 @@ import {
   createMintToInstruction,
   createUpdateFieldInstruction,
   ExtensionType,
-  getAccount,
   getAssociatedTokenAddressSync,
   type Account,
   type Mint,
+  unpackAccount,
   unpackMint,
   getMintLen,
   LENGTH_SIZE,
@@ -384,26 +384,41 @@ export async function mintPass(
 }
 
 /**
- * Where a pass stands on devnet, read without sending anything. A pass was issued at `mint` only
- * if the account there is owned by Token-2022 and is an initialized mint:
+ * Where a pass stands on devnet, read in one getMultipleAccounts call (one context slot) without
+ * sending anything. A pass was issued at `mint` only if the account there is owned by Token-2022
+ * and is an initialized mint:
  *   - "absent": no account, or a System-owned account with no data, which anyone's transfer can
  *     make, so no pass was issued and one can be minted there;
  *   - "minted": an issued pass with decimals 0 and a supply of one, whose one token `holder`'s
- *     associated token account, holding that mint for that owner, holds;
- *   - "unheld": any other initialized Token-2022 mint there: supply other than one (such as 0
- *     after a burn), mismatched decimals (other than 0), or `holder`'s associated token account
- *     missing, unreadable as a Token-2022 account, for another mint, owned by a wrong owner, or
- *     holding an amount other than one;
+ *     initialized associated token account, holding that mint for that owner, holds in that same
+ *     read;
+ *   - "revoked": an initialized Token-2022 mint with decimals 0 and a supply of 0 where that same
+ *     read shows `holder`'s initialized associated token account present for that mint and owner
+ *     with amount 0 (burned);
+ *   - "unheld": any other initialized Token-2022 mint there where that one read establishes
+ *     neither "minted" nor "revoked": a missing or uninitialized `holder` associated token
+ *     account, unreadable as a Token-2022 account, for another mint, owned by a wrong owner,
+ *     mismatched decimals (other than 0), or any other supply and amount combination;
  *   - "occupied": any other account, which limen did not make.
  * A request that fails is thrown, not read as a state. Another cluster is refused first.
  */
 export async function passMintState(
   mint: PublicKey,
   holder: PublicKey,
-): Promise<"absent" | "minted" | "unheld" | "occupied"> {
+): Promise<"absent" | "minted" | "revoked" | "unheld" | "occupied"> {
   const connection = devnetConnection();
   await requireDevnet(connection);
-  const info = await connection.getAccountInfo(mint, "confirmed");
+  const tokenAccount = passTokenAccount(mint, holder);
+  const accounts = await connection.getMultipleAccountsInfo(
+    [mint, tokenAccount],
+    "confirmed",
+  );
+  if (accounts.length !== 2) {
+    throw new Error(
+      `getMultipleAccounts returned ${accounts.length} entries; expected 2`,
+    );
+  }
+  const [info, tokenInfo] = accounts;
   if (info === null || fundedOnly(info)) return "absent";
   if (!info.owner.equals(TOKEN_2022_PROGRAM_ID)) return "occupied";
   let state: Mint;
@@ -417,24 +432,24 @@ export async function passMintState(
   if (!state.isInitialized) return "occupied";
   let held: Account;
   try {
-    held = await getAccount(
-      connection,
-      passTokenAccount(mint, holder),
-      "confirmed",
-      TOKEN_2022_PROGRAM_ID,
-    );
+    held = unpackAccount(tokenAccount, tokenInfo, TOKEN_2022_PROGRAM_ID);
   } catch (err) {
-    // A missing or foreign token account is a fact: the holder does not hold the pass.
+    // A missing or foreign token account does not establish a burn; only a present holder token
+    // account with amount 0 does.
     if (err instanceof TokenError) return "unheld";
     throw err;
   }
-  return state.supply === 1n &&
-    state.decimals === 0 &&
-    held.mint.equals(mint) &&
-    held.owner.equals(holder) &&
-    held.amount === 1n
-    ? "minted"
-    : "unheld";
+  if (
+    !held.isInitialized ||
+    state.decimals !== PASS_DECIMALS ||
+    !held.mint.equals(mint) ||
+    !held.owner.equals(holder)
+  ) {
+    return "unheld";
+  }
+  if (state.supply === 1n && held.amount === 1n) return "minted";
+  if (state.supply === 0n && held.amount === 0n) return "revoked";
+  return "unheld";
 }
 
 /**

@@ -83,11 +83,11 @@ export interface PassMinter {
       readonly checkedInAt: number;
     },
   ): Promise<{ readonly signature: string }>;
-  /** Reads the chain at `mint`: absent (empty or funded-only), minted to `wallet`, an unheld pass, or occupied by another account. */
+  /** Reads the chain at `mint` in one slot: absent (empty or funded-only), minted to `wallet`, revoked (burned, holder token account present with amount 0), unheld (inconclusive, e.g. missing holder account), or occupied by another account. */
   state(
     wallet: string,
     mint: string,
-  ): Promise<"absent" | "minted" | "unheld" | "occupied">;
+  ): Promise<"absent" | "minted" | "revoked" | "unheld" | "occupied">;
 }
 
 /**
@@ -519,15 +519,18 @@ interface Reservation {
 
 /**
  * Brings a pending reservation to a pass. For a reservation an earlier request made, the chain is
- * read first (passMintState): a pass the wallet holds is recorded as done without minting; a pass
- * issued at the address, an initialized Token-2022 mint, that the wallet does not hold is
- * recorded revoked and answered 409, never minted again; and any other account there, one limen
- * did not make, answers 502 mint_address_occupied without changing the row. An empty address, or
- * one that holds only lamports anyone could have sent, is minted to. Any failure never deletes the
- * reservation and answers 502: the row may be done (when a concurrent request won) or pending, and
- * the operator reads the row first. While the row stays pending, the next request for this
- * check-in reads the chain again. When two requests both reach completion, only the one that moves
- * the row from pending to done answers 201.
+ * read first in one getMultipleAccounts call (passMintState): a pass the wallet holds is recorded
+ * as done without minting; an initialized Token-2022 mint (decimals 0, supply 0) where that same
+ * read shows the wallet's token account present with amount 0 is recorded revoked and answered
+ * 409, never minted again; a missing wallet token account, or any other initialized mint read that
+ * establishes neither done nor revoked, answers 502 mint_failed and leaves the row pending and
+ * retryable; and any other account there, one limen did not make, answers 502
+ * mint_address_occupied without changing the row. An empty address, or one that holds only
+ * lamports anyone could have sent, is minted to. Any failure never deletes the reservation and
+ * answers 502: the row may be done (when a concurrent request won) or pending, and the operator
+ * reads the row first. While the row stays pending, the next request for this check-in reads the
+ * chain again. When two requests both reach completion, only the one that moves the row from
+ * pending to done answers 201.
  */
 async function completePass(
   deps: CheckinDeps,
@@ -561,16 +564,27 @@ async function completePass(
     if (reservation.earlier === true) {
       const state = await deps.minter.state(wallet, mint);
       if (state === "minted") return done(null);
-      // An initialized Token-2022 mint at the derived address is a pass issued there, burned or
-      // not, so the check-in is never retried. The wallet does not hold it, so it was revoked.
-      if (state === "unheld") {
-        deps.db
+      // Terminal revoked is written only when one single-slot read positively establishes that the
+      // mint is initialized (supply 0, decimals 0) and the wallet's token account is present with
+      // amount 0.
+      if (state === "revoked") {
+        const { changes } = deps.db
           .prepare(
             "UPDATE checkins SET mint_status = 'revoked' WHERE id = ? AND mint_status = 'pending'",
           )
           .run(reservation.id);
+        if (Number(changes) !== 1) {
+          const current = deps.db
+            .prepare("SELECT mint_status FROM checkins WHERE id = ?")
+            .get(reservation.id) as { mint_status: string | null } | undefined;
+          if (current?.mint_status !== "revoked")
+            return refuse(409, "already_checked_in");
+        }
         return refuse(409, "pass_revoked");
       }
+      // Missing holder token account, or any read that establishes neither done nor revoked: leave
+      // the row pending and retryable.
+      if (state === "unheld") return refuse(502, "mint_failed");
       // An account limen did not make: leave the row unchanged, for an operator.
       if (state === "occupied") return refuse(502, "mint_address_occupied");
     }
