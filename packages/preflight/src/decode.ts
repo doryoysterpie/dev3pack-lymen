@@ -343,8 +343,11 @@ const TOKEN_AUTHORITY_TYPE_COUNT = 4;
 
 // Tags shown by name only, at their exact data length and with their
 // accounts (solana-program/token 38de8d1, interface/src/instruction.rs,
-// unpack at lines 571, 626, 627 and 646). None of them moves tokens, changes
-// an authority or freezes an account. Every other tag not decoded below,
+// unpack at lines 571, 626, 627 and 646). None of them moves tokens or
+// changes an existing authority; on Token-2022, InitializeAccount and
+// InitializeAccount3 set the new account's state from the mint's default
+// account state, which can be Frozen (solana-program/token-2022 efe55b4,
+// program/src/processor.rs:139 and :238). Every other tag not decoded below,
 // FreezeAccount and ThawAccount among them, goes to the fallback card.
 const TOKEN_NAMED: Readonly<
   Record<
