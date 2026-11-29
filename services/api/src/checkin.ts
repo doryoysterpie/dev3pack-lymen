@@ -527,10 +527,10 @@ interface Reservation {
  * retryable; and any other account there, one limen did not make, answers 502
  * mint_address_occupied without changing the row. An empty address, or one that holds only
  * lamports anyone could have sent, is minted to. Any failure never deletes the reservation and
- * answers 502: the row may be done (when a concurrent request won) or pending, and the operator
- * reads the row first. While the row stays pending, the next request for this check-in reads the
- * chain again. When two requests both reach completion, only the one that moves the row from
- * pending to done answers 201.
+ * answers 502: the row may be done (when a concurrent request won), revoked (when a concurrent
+ * request saw it burned) or pending, and the operator reads the row first. While the row stays
+ * pending, the next request for this check-in reads the chain again. When two requests both reach
+ * completion, only the one that moves the row from pending to done answers 201.
  */
 async function completePass(
   deps: CheckinDeps,

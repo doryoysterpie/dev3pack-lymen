@@ -2323,7 +2323,7 @@ test("the check-in section of services/api/README.md states ruling 25a word for 
   );
 });
 
-test("after a 502, the row may be pending or done when a concurrent request won, and checkin.ts and README.md say so and tell the operator to read the row", async () => {
+test("after a 502, the row may be pending, done or revoked, and checkin.ts and README.md say so in both sections and tell the operator to read the row", async () => {
   // Single failing mint: 502 leaves the row pending.
   const single = setup();
   const singleMint = passAddress("day-2", "LMN-0001");
@@ -2396,6 +2396,52 @@ test("after a 502, the row may be pending or done when a concurrent request won,
     { mint: singleMint, mint_status: "done" },
   ]);
 
+  // Racing recovery requests on a pending row where one reads revoked (409 pass_revoked) while
+  // the other hits an RPC error (502 mint_failed): after the 502, the row is revoked.
+  const revokedRace = setup();
+  revokedRace.minting.failNextMint();
+  assert.equal(
+    (
+      await checkInAt(
+        revokedRace.deps,
+        request(revokedRace.alice, "LMN-0001"),
+        T + 5,
+      )
+    ).status,
+    502,
+  );
+  let stateCalls = 0;
+  let revokedRecorded!: () => void;
+  const waitForRevoked = new Promise<void>((resolve) => {
+    revokedRecorded = resolve;
+  });
+  const revokedDeps = {
+    ...revokedRace.deps,
+    minter: {
+      ...revokedRace.deps.minter,
+      async state(): Promise<"revoked"> {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          setImmediate(() => revokedRecorded());
+          return "revoked";
+        }
+        await waitForRevoked;
+        throw new Error("rpc timeout");
+      },
+    },
+  };
+  const revokedAnswers = await Promise.all([
+    retryAt(revokedDeps, revokedRace.alice, T + 12),
+    retryAt(revokedDeps, revokedRace.alice, T + 12),
+  ]);
+  assert.deepEqual(revokedAnswers.map((a) => a.status).sort(), [409, 502]);
+  assert.deepEqual(revokedAnswers.find((a) => a.status === 502)?.body, {
+    error: "mint_failed",
+  });
+  assert.deepEqual(mintRows(revokedRace.db), [
+    { mint: singleMint, mint_status: "revoked" },
+  ]);
+
   const source = readFileSync(new URL("./checkin.ts", import.meta.url), "utf8");
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   assert.doesNotMatch(
@@ -2406,14 +2452,21 @@ test("after a 502, the row may be pending or done when a concurrent request won,
     readme,
     /If the mint fails, or lands but is not recorded, the reservation stays pending/,
   );
+  const mintingSection =
+    /- \*\*Minting\*\*([\s\S]*?)\n\nWith `REGISTRATION_SALT`/.exec(
+      readme,
+    )?.[1] ?? "";
+  const stateSection =
+    /### A check-in's mint state\n([\s\S]*?)\n```sql/.exec(readme)?.[1] ?? "";
   for (const [label, text] of [
     ["checkin.ts", source],
-    ["services/api/README.md", readme],
+    ["services/api/README.md (Minting)", mintingSection],
+    ["services/api/README.md (A check-in's mint state)", stateSection],
   ] as const) {
     assert.match(
       text,
-      /502[\s\S]{0,240}\b(?:done\b[\s\S]{0,80}\bpending|pending\b[\s\S]{0,80}\bdone)\b/,
-      `${label} states the row may be done or pending after a 502`,
+      /502[\s\S]{0,240}\bdone\b[\s\S]{0,120}\brevoked\b[\s\S]{0,120}\bpending\b/,
+      `${label} states the row may be done, revoked or pending after a 502`,
     );
     assert.match(
       text,
