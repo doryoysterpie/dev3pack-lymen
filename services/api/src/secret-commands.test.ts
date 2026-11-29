@@ -20,6 +20,7 @@ import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { loadPassMintSecret } from "./checkin.ts";
 import { loadRegistrationSalt } from "./registration.ts";
 
 const EXAMPLE = readFileSync(
@@ -138,6 +139,15 @@ test("the REGISTRATION_SALT commands in .env.example and the import error write 
   );
 });
 
+test("the PASS_MINT_SECRET commands in .env.example and the start-up error write a new secret into .env without printing it", () => {
+  const documented = documentedCommand("PASS_MINT_SECRET");
+  assertWritesWithoutPrinting(documented, "PASS_MINT_SECRET");
+  assert.throws(
+    () => loadPassMintSecret(undefined),
+    (err: Error) => recommendedCommand(err.message) === documented,
+  );
+});
+
 // The one command form that writes a secret without printing it, for the variable it names. It
 // must be the whole command: nothing may come before or after it on its line.
 // A blank line, then NAME= and the generator's output, piped so the secret is in no argument.
@@ -214,7 +224,12 @@ test("every secret .env.example documents comes with a command that writes it in
   const secrets = documentedSecrets();
   assert.deepEqual(
     secrets.map((s) => s.name),
-    ["REGISTRATION_SALT", "STATION_DISPLAY_TOKEN", "TRIAGE_TOKEN"],
+    [
+      "REGISTRATION_SALT",
+      "PASS_MINT_SECRET",
+      "STATION_DISPLAY_TOKEN",
+      "TRIAGE_TOKEN",
+    ],
   );
   for (const { name, comment } of secrets) {
     const lines = comment.filter((c) => MAKES_A_SECRET.test(c));
@@ -248,4 +263,25 @@ test("every secret command in a README writes into .env without printing", () =>
           assertSecretLine(line, `${relative(ROOT, file)}:${i + 1}`);
       });
   }
+});
+
+test("the registration list the README imports is in a gitignored folder, and the README says to delete it after import", () => {
+  // The list holds plaintext registration IDs; only their salted hashes belong in the database.
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const commands = [
+    ...readme.matchAll(/npm run import-registrations -w @limen\/api -- (\S+)/g),
+  ];
+  assert.ok(commands.length > 0, "the README documents an import");
+  const apiDir = fileURLToPath(new URL("..", import.meta.url));
+  for (const [, path] of commands) {
+    const ignored = spawnSync("git", ["check-ignore", "-q", path!], {
+      cwd: apiDir,
+    });
+    assert.equal(ignored.status, 0, `${path} is ignored by git`);
+  }
+  const section = readme.slice(
+    readme.indexOf("then import the registration list"),
+    readme.indexOf("## Reports (E-10)"),
+  );
+  assert.match(section, /[Dd]elete the list after the import/);
 });

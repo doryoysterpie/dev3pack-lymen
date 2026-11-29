@@ -574,7 +574,6 @@ test("with a 2 s response delay, a QR that expires in transit is not drawn, and 
     version: API_VERSION,
     stationSigner: SIGNER,
     stationDisplayToken: secret,
-    now: () => Math.floor(apiMs() / 1000),
     nowMs: apiMs,
   });
   const seenUrls: string[] = [];

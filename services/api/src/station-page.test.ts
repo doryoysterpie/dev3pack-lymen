@@ -36,7 +36,7 @@ import {
   TEST_STATION_SETTINGS,
 } from "./test-station.ts";
 
-const T = TEST_STATION_SETTINGS.now();
+const T = Math.floor(TEST_STATION_SETTINGS.nowMs() / 1000);
 const STATION_BUILD = fileURLToPath(
   new URL("../../../apps/station/build.ts", import.meta.url),
 );
