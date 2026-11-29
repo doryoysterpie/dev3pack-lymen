@@ -1605,14 +1605,18 @@ test("POST /checkins runs the check-in end to end, and answers 503 on a server b
   }
 });
 
-test("the API reads one millisecond clock: a server built without nowMs is refused", () => {
-  const { db, deps } = setup();
-  // A JavaScript caller could pass only a whole-second clock; at 60.500 s that read 60.000 s.
-  const secondsOnly = {
+test("createApiServer accepts E-03's whole-second now clock without check-in, deriving nowMs as now() * 1000, and requires nowMs wherever check-in is enabled", async () => {
+  const { db, deps, alice } = setup();
+  const displaySecret = "test-display-token-0123456789abcdef";
+  const baseCtx = {
     db,
     version: API_VERSION,
     stationSigner: ORGANIZER,
-    stationDisplayToken: "test-display-token-0123456789abcdef",
+    stationDisplayToken: displaySecret,
+  };
+  // Check-in enabled with whole-second clock only: refused.
+  const secondsWithCheckin = {
+    ...baseCtx,
     now: () => T + 60,
     checkin: {
       registrations: deps.registrations,
@@ -1620,9 +1624,96 @@ test("the API reads one millisecond clock: a server built without nowMs is refus
       mintSecret: MINT_SECRET,
     },
   } as unknown as Parameters<typeof createApiServer>[0];
-  assert.throws(() => createApiServer(secondsOnly), {
+  assert.throws(() => createApiServer(secondsWithCheckin), {
+    name: "TypeError",
     message: "createApiServer needs nowMs, the API's millisecond clock",
   });
+  // Neither clock, or a non-function clock: refused even without check-in.
+  for (const bad of [
+    baseCtx,
+    { ...baseCtx, now: 123 },
+    { ...baseCtx, now: () => T, nowMs: "bad" },
+  ]) {
+    assert.throws(
+      () =>
+        createApiServer(
+          bad as unknown as Parameters<typeof createApiServer>[0],
+        ),
+      { name: "TypeError" },
+    );
+  }
+  // Station-only server with whole-second now: accepted, derives nowMs = now() * 1000, and
+  // mutating ctx.checkin afterwards cannot enable check-in on a whole-second clock.
+  let nowCalls = 0;
+  const stationOnlyCtx: Record<string, unknown> = {
+    ...baseCtx,
+    now: () => {
+      nowCalls += 1;
+      return T + 42;
+    },
+  };
+  const stationServer = createApiServer(
+    stationOnlyCtx as unknown as Parameters<typeof createApiServer>[0],
+  );
+  stationOnlyCtx.checkin = {
+    registrations: deps.registrations,
+    minter: deps.minter,
+    mintSecret: MINT_SECRET,
+  };
+  // Both clocks supplied: nowMs wins and now is not called.
+  let ignoredNowCalls = 0;
+  const bothServer = createApiServer({
+    ...baseCtx,
+    now: () => {
+      ignoredNowCalls += 1;
+      return T;
+    },
+    nowMs: () => (T + 15) * 1000 + 900,
+  });
+  for (const s of [stationServer, bothServer]) {
+    await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", resolve));
+  }
+  try {
+    const stationBase = `http://127.0.0.1:${(stationServer.address() as AddressInfo).port}`;
+    const qrRes = await fetch(`${stationBase}/stations/st-front/qr`, {
+      headers: {
+        authorization: `Bearer ${stationDisplayToken(displaySecret, "st-front")}`,
+      },
+    });
+    assert.equal(qrRes.status, 200);
+    const qrBody = (await qrRes.json()) as {
+      issued_at: number;
+      expires_at: number;
+    };
+    assert.deepEqual(
+      [qrBody.issued_at, qrBody.expires_at, nowCalls],
+      [T + 42, T + 102, 1],
+    );
+    const checkinRes = await fetch(`${stationBase}/checkins`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request(alice, "LMN-0001")),
+    });
+    assert.deepEqual(
+      [checkinRes.status, await checkinRes.json()],
+      [503, { error: "check_in_unavailable" }],
+    );
+
+    const bothBase = `http://127.0.0.1:${(bothServer.address() as AddressInfo).port}`;
+    const bothRes = await fetch(`${bothBase}/stations/st-front/qr`, {
+      headers: {
+        authorization: `Bearer ${stationDisplayToken(displaySecret, "st-front")}`,
+      },
+    });
+    assert.equal(bothRes.status, 200);
+    const bothBody = (await bothRes.json()) as { issued_at: number };
+    assert.equal(bothBody.issued_at, T + 15);
+    assert.equal(ignoredNowCalls, 0);
+  } finally {
+    for (const s of [stationServer, bothServer]) {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+  }
 });
 
 test("POST /checkins checks the QR window against the millisecond clock: at 60.500 s a QR is refused", async () => {

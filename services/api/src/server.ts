@@ -35,7 +35,13 @@ export const API_VERSION: string = (
   }
 ).version;
 
-export interface ApiContext {
+export interface CheckinServerOptions {
+  readonly registrations: CheckinRegistrations;
+  readonly minter: PassMinter;
+  readonly mintSecret: string;
+}
+
+interface ApiContextBase {
   /** Report triage settings (E-10 on). Unset means the system clock and no re-simulation. */
   readonly reports?: ReportOptions;
   readonly db: DatabaseSync;
@@ -44,25 +50,38 @@ export interface ApiContext {
   readonly stationSigner: StationSigner;
   /** STATION_DISPLAY_TOKEN, the secret each station's display token derives from. */
   readonly stationDisplayToken: string;
-  /**
-   * The current Unix time in milliseconds: the one clock the API reads. A time in whole seconds
-   * is floor(nowMs() / 1000), never a second clock, so a station QR's 60 s window is checked to
-   * the millisecond. createApiServer refuses a context without it.
-   */
-  readonly nowMs: () => number;
   /** The built station page, served at /station (station-page.ts). Unset or null: 503. */
   readonly stationPage?: Buffer | null;
-  /**
-   * Check-in dependencies (E-05): registration binding from E-07, minting from E-06, and the
-   * secret each pass's mint keypair is derived from. The running API (index.ts) sets them when
-   * REGISTRATION_SALT is set; unset, POST /checkins answers 503.
-   */
-  readonly checkin?: {
-    readonly registrations: CheckinRegistrations;
-    readonly minter: PassMinter;
-    readonly mintSecret: string;
-  };
 }
+
+export type ApiContext = ApiContextBase &
+  (
+    | {
+        /**
+         * The current Unix time in milliseconds: required wherever check-in is wired, so a
+         * station QR's 60 s window is checked to the millisecond. A time in whole seconds is
+         * floor(nowMs() / 1000).
+         */
+        readonly nowMs: () => number;
+        /** Whole-second clock (E-03); ignored when nowMs is given. */
+        readonly now?: () => number;
+        /**
+         * Check-in dependencies (E-05): registration binding from E-07, minting from E-06, and
+         * the secret each pass's mint keypair is derived from. The running API (index.ts) sets
+         * them when REGISTRATION_SALT is set; unset, POST /checkins answers 503.
+         */
+        readonly checkin?: CheckinServerOptions;
+      }
+    | {
+        /**
+         * The current Unix time in whole seconds (E-03). When only now is given on a server
+         * without check-in, nowMs is derived as now() * 1000.
+         */
+        readonly now: () => number;
+        readonly nowMs?: undefined;
+        readonly checkin?: undefined;
+      }
+  );
 
 /** Largest check-in body accepted, in bytes; a larger one is answered 413. */
 export const MAX_CHECKIN_BODY_BYTES = 8 * 1024;
@@ -87,6 +106,8 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer | null> {
 
 async function postCheckin(
   ctx: ApiContext,
+  checkin: CheckinServerOptions | undefined,
+  readCheckinNowMs: (() => number) | undefined,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -94,7 +115,7 @@ async function postCheckin(
     sendJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
     return;
   }
-  if (ctx.checkin === undefined) {
+  if (checkin === undefined || readCheckinNowMs === undefined) {
     sendJson(res, 503, { error: "check_in_unavailable" });
     return;
   }
@@ -124,12 +145,12 @@ async function postCheckin(
     {
       db: ctx.db,
       allowlist: stationAllowlist([ctx.stationSigner.publicKey]),
-      registrations: ctx.checkin.registrations,
-      minter: ctx.checkin.minter,
-      mintSecret: ctx.checkin.mintSecret,
+      registrations: checkin.registrations,
+      minter: checkin.minter,
+      mintSecret: checkin.mintSecret,
     },
     body,
-    ctx.nowMs(),
+    readCheckinNowMs(),
   );
   sendJson(res, outcome.status, outcome.body);
 }
@@ -165,6 +186,7 @@ function hasBearerToken(req: IncomingMessage, expected: string): boolean {
 
 function stationQr(
   ctx: ApiContext,
+  readNowMs: () => number,
   req: IncomingMessage,
   res: ServerResponse,
   stationId: string,
@@ -209,7 +231,7 @@ function stationQr(
         "SELECT id, starts_at, ends_at FROM sessions ORDER BY starts_at DESC, id",
       )
       .all() as { id: string; starts_at: number; ends_at: number }[];
-    const nowMs = ctx.nowMs();
+    const nowMs = readNowMs();
     const now = Math.floor(nowMs / 1000);
     const session = sessions.find((s) => s.starts_at <= now && now < s.ends_at);
     issued =
@@ -240,12 +262,33 @@ function stationQr(
 }
 
 export function createApiServer(ctx: ApiContext): Server {
-  // A JavaScript caller is not held to the type, so the clock is checked here too.
-  if (typeof ctx.nowMs !== "function") {
+  // A JavaScript caller is not held to the type, so the clocks and check-in wiring are read once
+  // and checked here too.
+  const rawNowMs = ctx.nowMs;
+  const rawNow = ctx.now;
+  const checkin = ctx.checkin;
+  if (rawNowMs !== undefined && typeof rawNowMs !== "function") {
     throw new TypeError(
       "createApiServer needs nowMs, the API's millisecond clock",
     );
   }
+  if (rawNow !== undefined && typeof rawNow !== "function") {
+    throw new TypeError("createApiServer needs nowMs or now");
+  }
+  if (checkin !== undefined && typeof rawNowMs !== "function") {
+    throw new TypeError(
+      "createApiServer needs nowMs, the API's millisecond clock",
+    );
+  }
+  if (typeof rawNowMs !== "function" && typeof rawNow !== "function") {
+    throw new TypeError("createApiServer needs nowMs or now");
+  }
+  const readCheckinNowMs =
+    typeof rawNowMs === "function"
+      ? (): number => rawNowMs.call(ctx)
+      : undefined;
+  const readNowMs =
+    readCheckinNowMs ?? ((): number => rawNow!.call(ctx) * 1000);
   if (ctx.stationPage != null) assertStationPage(ctx.stationPage);
   return createServer((req, res) => {
     try {
@@ -283,7 +326,7 @@ export function createApiServer(ctx: ApiContext): Server {
         return;
       }
       if (pathname === "/checkins") {
-        postCheckin(ctx, req, res).catch(() => {
+        postCheckin(ctx, checkin, readCheckinNowMs, req, res).catch(() => {
           if (!res.headersSent) sendJson(res, 500, { error: "internal" });
           else res.destroy();
         });
@@ -291,7 +334,7 @@ export function createApiServer(ctx: ApiContext): Server {
       }
       const qr = STATION_QR_PATH.exec(pathname);
       if (qr?.[1]) {
-        stationQr(ctx, req, res, qr[1]);
+        stationQr(ctx, readNowMs, req, res, qr[1]);
         return;
       }
       sendJson(res, 404, { error: "not_found" });
