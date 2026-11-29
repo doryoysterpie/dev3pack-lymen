@@ -4,9 +4,11 @@
 // registration ID; the ID travels only in the POST body), and only the separate "Sign this
 // message" button, shown with that message, has the wallet sign it. Input props and state
 // transitions come from panel.ts so the registration ID input is always masked with
-// secureTextEntry, never shown in clear text, and cleared once the check-in POST returns.
+// secureTextEntry, never shown in clear text, and cleared once the check-in POST returns. While
+// mounted, CheckinPanel blocks screenshots and the Recents snapshot through expo-screen-capture,
+// loaded lazily on mount.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { CHECKIN_API_URL, STATION_SIGNERS } from "./config.ts";
@@ -20,8 +22,10 @@ import {
   INITIAL_CHECKIN_PANEL_STATE,
   preparePanelCheckin,
   type CheckinPanelState,
+  type CheckinScreenCaptureState,
   type ReadyCheckin,
 } from "./panel.ts";
+import { acquireScreenCaptureBlock } from "./screen-capture.ts";
 
 const deps: CheckinFlowDeps = {
   apiBase: CHECKIN_API_URL,
@@ -36,6 +40,34 @@ export function CheckinPanel({ qr }: { readonly qr: string }) {
   const [state, setState] = useState<CheckinPanelState>(
     INITIAL_CHECKIN_PANEL_STATE,
   );
+  const [screenCapture, setScreenCapture] =
+    useState<CheckinScreenCaptureState>("blocking");
+
+  useEffect(() => {
+    let active = true;
+    let release: (() => Promise<void>) | null = null;
+    void acquireScreenCaptureBlock().then(
+      (fn) => {
+        if (!active) {
+          void fn().catch(() => {});
+          return;
+        }
+        release = fn;
+        setScreenCapture("blocked");
+      },
+      () => {
+        if (active) setScreenCapture("unavailable");
+      },
+    );
+    return () => {
+      active = false;
+      if (release !== null) {
+        const fn = release;
+        release = null;
+        void fn().catch(() => {});
+      }
+    };
+  }, []);
 
   const checkIn = async () => {
     const registrationText = state.registrationText;
@@ -83,11 +115,13 @@ export function CheckinPanel({ qr }: { readonly qr: string }) {
     }
   };
 
-  const view = checkinPanelView(state);
+  const view = checkinPanelView(state, screenCapture);
 
   return (
     <View style={styles.panel}>
-      {view.step.kind === "form" ? (
+      {view.step.kind === "blocking" || view.step.kind === "unavailable" ? (
+        <Text style={styles.body}>{view.step.message}</Text>
+      ) : view.step.kind === "form" ? (
         <>
           <Text style={styles.label}>{view.step.label}</Text>
           <TextInput

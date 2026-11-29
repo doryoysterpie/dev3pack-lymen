@@ -4,6 +4,7 @@
 // the check-in POST returns.
 
 import type { CheckinResult } from "./client.ts";
+import { DEVELOPMENT_BUILD_REQUIRED_MESSAGE } from "./dev-build.ts";
 import {
   prepareCheckin,
   type CheckinFlowDeps,
@@ -11,6 +12,8 @@ import {
 } from "./flow.ts";
 
 export type ReadyCheckin = Extract<PreparedCheckin, { ok: true }>;
+
+export type CheckinScreenCaptureState = "blocking" | "blocked" | "unavailable";
 
 export interface CheckinPanelState {
   readonly registrationText: string;
@@ -36,6 +39,14 @@ export interface CheckinRegistrationInputProps {
 
 export type CheckinPanelStepView =
   | {
+      readonly kind: "blocking";
+      readonly message: string;
+    }
+  | {
+      readonly kind: "unavailable";
+      readonly message: string;
+    }
+  | {
       readonly kind: "form";
       readonly label: string;
       readonly input: CheckinRegistrationInputProps;
@@ -57,8 +68,29 @@ export interface CheckinPanelView {
   readonly resultText: string | null;
 }
 
-/** Pure projection from panel state to rendered props and displayed text. */
-export function checkinPanelView(state: CheckinPanelState): CheckinPanelView {
+/** Pure projection from panel state and screen-capture status to rendered props and displayed text. */
+export function checkinPanelView(
+  state: CheckinPanelState,
+  screenCapture: CheckinScreenCaptureState = "blocked",
+): CheckinPanelView {
+  if (screenCapture === "blocking") {
+    return {
+      step: {
+        kind: "blocking",
+        message: "Blocking screen capture for check-in...",
+      },
+      resultText: null,
+    };
+  }
+  if (screenCapture === "unavailable") {
+    return {
+      step: {
+        kind: "unavailable",
+        message: DEVELOPMENT_BUILD_REQUIRED_MESSAGE,
+      },
+      resultText: null,
+    };
+  }
   const step: CheckinPanelStepView =
     state.ready === null
       ? {

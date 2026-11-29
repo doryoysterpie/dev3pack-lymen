@@ -52,10 +52,23 @@ interface VNode {
   readonly props: Record<string, unknown>;
 }
 
+interface EffectSlot {
+  deps: readonly unknown[] | undefined;
+  cleanup: (() => void) | undefined;
+  pending: (() => void | (() => void)) | null;
+}
+
 const hooksState = {
   slots: [] as unknown[],
   cursor: 0,
+  effects: [] as EffectSlot[],
+  effectCursor: 0,
   nowMs: (FIXTURE.issued_at + 10) * 1000,
+  screenCaptureImports: 0,
+  preventCalls: [] as (string | undefined)[],
+  allowCalls: [] as (string | undefined)[],
+  preventImpl: (async () => {}) as (key?: string) => Promise<void>,
+  allowImpl: (async () => {}) as (key?: string) => Promise<void>,
   fetchFn: (async () =>
     new Response("{}", { status: 500 })) as unknown as HttpFetch,
   signer: {
@@ -71,6 +84,10 @@ const hooksState = {
 const harnessGlobal = globalThis as unknown as {
   __panelHarness: typeof hooksState & {
     useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void];
+    useEffect(
+      effect: () => void | (() => void),
+      deps?: readonly unknown[],
+    ): void;
     jsx(type: VNode["type"], props: Record<string, unknown>): VNode;
   };
 };
@@ -85,6 +102,25 @@ harnessGlobal.__panelHarness = Object.assign(hooksState, {
     };
     return [hooksState.slots[idx] as T, set];
   },
+  useEffect(
+    effect: () => void | (() => void),
+    deps?: readonly unknown[],
+  ): void {
+    const idx = hooksState.effectCursor++;
+    const prev = hooksState.effects[idx];
+    const changed =
+      prev === undefined ||
+      deps === undefined ||
+      prev.deps === undefined ||
+      deps.length !== prev.deps.length ||
+      deps.some((d, i) => !Object.is(d, prev.deps![i]));
+    if (prev === undefined) {
+      hooksState.effects.push({ deps, cleanup: undefined, pending: effect });
+    } else if (changed) {
+      prev.deps = deps;
+      prev.pending = effect;
+    }
+  },
   jsx(type: VNode["type"], props: Record<string, unknown>): VNode {
     return { type, props };
   },
@@ -97,7 +133,24 @@ registerHooks({
     if (specifier === "react") {
       return {
         shortCircuit: true,
-        url: "data:text/javascript,export const useState = (...a) => globalThis.__panelHarness.useState(...a);",
+        url: "data:text/javascript,export const useState = (...a) => globalThis.__panelHarness.useState(...a); export const useEffect = (...a) => globalThis.__panelHarness.useEffect(...a);",
+      };
+    }
+    if (specifier === "expo-screen-capture") {
+      hooksState.screenCaptureImports += 1;
+      return {
+        shortCircuit: true,
+        url: [
+          "data:text/javascript,",
+          "export const preventScreenCaptureAsync = async (key) => {",
+          "  globalThis.__panelHarness.preventCalls.push(key);",
+          "  return await globalThis.__panelHarness.preventImpl(key);",
+          "};",
+          "export const allowScreenCaptureAsync = async (key) => {",
+          "  globalThis.__panelHarness.allowCalls.push(key);",
+          "  return await globalThis.__panelHarness.allowImpl(key);",
+          "};",
+        ].join("\n"),
       };
     }
     if (specifier === "react/jsx-runtime") {
@@ -228,6 +281,41 @@ function displayedTexts(tree: VNode): string[] {
   return strings;
 }
 
+function resetPanelMount(): void {
+  hooksState.slots = [];
+  hooksState.effects = [];
+  hooksState.preventCalls = [];
+  hooksState.allowCalls = [];
+  hooksState.preventImpl = async () => {};
+  hooksState.allowImpl = async () => {};
+}
+
+function flushPendingEffects(): void {
+  for (const slot of hooksState.effects) {
+    if (slot.pending !== null) {
+      slot.cleanup?.();
+      const fn = slot.pending;
+      slot.pending = null;
+      const cleanup = fn();
+      slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
+    }
+  }
+}
+
+function unmountEffects(): void {
+  for (const slot of hooksState.effects) {
+    slot.cleanup?.();
+    slot.cleanup = undefined;
+  }
+  hooksState.effects = [];
+}
+
+const flushTurns = async (turns = 4): Promise<void> => {
+  for (let i = 0; i < turns; i++) {
+    await new Promise<void>((r) => setImmediate(r));
+  }
+};
+
 test("CheckinPanel masks the registration ID input, never renders the ID in displayed text, and clears the field once the check-in POST returns", async () => {
   const realDateNow = Date.now;
   Date.now = () => hooksState.nowMs;
@@ -248,7 +336,7 @@ test("CheckinPanel masks the registration ID input, never renders the ID in disp
         body: { error: "unknown_registration" },
       },
     ]) {
-      hooksState.slots = [];
+      resetPanelMount();
       let postedBody = "";
       hooksState.fetchFn = async (_url, init) => {
         postedBody = String(init?.body ?? "");
@@ -259,7 +347,10 @@ test("CheckinPanel masks the registration ID input, never renders the ID in disp
 
       const render = (): VNode => {
         hooksState.cursor = 0;
-        return CheckinPanel({ qr: FIXTURE.valid });
+        hooksState.effectCursor = 0;
+        const out = CheckinPanel({ qr: FIXTURE.valid });
+        flushPendingEffects();
+        return out;
       };
 
       const pressAndSettle = async (button: VNode): Promise<VNode> => {
@@ -276,6 +367,8 @@ test("CheckinPanel masks the registration ID input, never renders the ID in disp
       };
 
       const secretId = "LMN-SECRET-7742";
+      render();
+      await flushTurns();
       let tree = render();
       const initialInputs = collectNodes(tree).filter(
         (n) => n.type === "TextInput",
@@ -340,10 +433,105 @@ test("CheckinPanel masks the registration ID input, never renders the ID in disp
           `displayed text holds registration ID after POST: ${s}`,
         );
       }
+      unmountEffects();
+      await flushTurns();
     }
   } finally {
     Date.now = realDateNow;
   }
+});
+
+test("CheckinPanel blocks screen capture via preventScreenCaptureAsync on mount before showing the input, calls allowScreenCaptureAsync on unmount, and shows the development-build message when expo-screen-capture is absent", async () => {
+  const render = (): VNode => {
+    hooksState.cursor = 0;
+    hooksState.effectCursor = 0;
+    const out = CheckinPanel({ qr: FIXTURE.valid });
+    flushPendingEffects();
+    return out;
+  };
+
+  // 1. Mount holds back the registration ID input until preventScreenCaptureAsync resolves, and
+  // unmount calls allowScreenCaptureAsync with the matching key.
+  resetPanelMount();
+  let releasePrevent!: () => void;
+  hooksState.preventImpl = () =>
+    new Promise<void>((resolve) => {
+      releasePrevent = resolve;
+    });
+  let tree = render();
+  await flushTurns();
+  assert.equal(
+    hooksState.preventCalls.length,
+    1,
+    "preventScreenCaptureAsync called on mount",
+  );
+  assert.equal(hooksState.allowCalls.length, 0);
+  assert.equal(
+    collectNodes(tree).filter((n) => n.type === "TextInput").length,
+    0,
+    "registration ID TextInput must not render before screen capture is blocked",
+  );
+
+  releasePrevent();
+  await flushTurns();
+  tree = render();
+  assert.equal(
+    collectNodes(tree).filter((n) => n.type === "TextInput").length,
+    1,
+    "registration ID TextInput renders once preventScreenCaptureAsync resolves",
+  );
+  assert.equal(
+    hooksState.allowCalls.length,
+    0,
+    "screen capture stays blocked while mounted",
+  );
+
+  unmountEffects();
+  await flushTurns();
+  assert.deepEqual(
+    hooksState.allowCalls,
+    hooksState.preventCalls,
+    "allowScreenCaptureAsync called on unmount with the same key",
+  );
+
+  // 2. Unmounting while preventScreenCaptureAsync is still in flight releases immediately once it settles.
+  resetPanelMount();
+  let releaseInFlight!: () => void;
+  hooksState.preventImpl = () =>
+    new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+  render();
+  await flushTurns();
+  assert.equal(hooksState.preventCalls.length, 1);
+  unmountEffects();
+  assert.equal(hooksState.allowCalls.length, 0);
+  releaseInFlight();
+  await flushTurns();
+  assert.deepEqual(hooksState.allowCalls, hooksState.preventCalls);
+
+  // 3. When expo-screen-capture is absent or unavailable, CheckinPanel renders no TextInput and
+  // shows the clear development-build message.
+  resetPanelMount();
+  hooksState.preventImpl = async () => {
+    throw new Error("Cannot find native module 'ExpoScreenCapture'");
+  };
+  render();
+  await flushTurns();
+  tree = render();
+  assert.equal(
+    collectNodes(tree).filter((n) => n.type === "TextInput").length,
+    0,
+  );
+  assert.ok(
+    displayedTexts(tree).some((s) =>
+      /this needs the development build/i.test(s),
+    ),
+    `expected development-build message in ${JSON.stringify(displayedTexts(tree))}`,
+  );
+  unmountEffects();
+  await flushTurns();
+  assert.deepEqual(hooksState.allowCalls, []);
 });
 
 test("checkinPanelView and preparePanelCheckin pure functions mask the input, omit the ID from all displayed text, and clear the field on every POST return", async () => {

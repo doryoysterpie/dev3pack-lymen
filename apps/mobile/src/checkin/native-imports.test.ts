@@ -182,6 +182,12 @@ registerHooks({
         url: "data:text/javascript,export const fetch = (...a) => globalThis.fetch(...a);",
       };
     }
+    if (specifier === "expo-screen-capture") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,throw new Error(\"Cannot find native module 'ExpoScreenCapture'\");",
+      };
+    }
     if (specifier.endsWith(".png")) {
       return {
         shortCircuit: true,
@@ -300,4 +306,13 @@ test("importing and rendering App with SolanaMobileWalletAdapter absent does not
     assert.match(missingNative.message, /this needs the development build/i);
   }
   assert.deepEqual(turboCalls, ["SolanaMobileWalletAdapter"]);
+
+  // Screen-capture guard is also lazy: absent ExpoScreenCapture does not break App import and
+  // surfaces the same clear development-build error when CheckinPanel mounts.
+  const { acquireScreenCaptureBlock } = await import("./screen-capture.ts");
+  await assert.rejects(acquireScreenCaptureBlock(), (err: Error) => {
+    assert.equal(err.name, "MissingDevelopmentBuildError");
+    assert.match(err.message, /this needs the development build/i);
+    return true;
+  });
 });
