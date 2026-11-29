@@ -12,6 +12,7 @@
     "types": ["node"]
   },
   "include": [
+    "packages/*/src/**/*.ts",
     "services/*/src/**/*.ts",
     "apps/station/src/**/*.ts",
     "apps/station/vite.config.ts",
