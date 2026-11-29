@@ -42,20 +42,33 @@ const reasonFor = async (envelope: (id: number) => string) => {
 const HASH = JSON.stringify(DEVNET_GENESIS_HASH);
 
 describe("the audit of 21e1f9f, item 6: the JSON-RPC envelope", () => {
-  it("compares the id as written, so 1.0000000000000001 is not 1", async () => {
-    assert.equal(
-      await reasonFor(
-        (id) =>
-          `{"jsonrpc":"2.0","id":${id}.0000000000000001,"result":${HASH}}`,
-      ),
-      "limen could not confirm devnet: getGenesisHash: the answer is for another request",
-    );
-    assert.equal(
-      await reasonFor(
-        (id) => `{"jsonrpc":"2.0","id":${id}e0,"result":${HASH}}`,
-      ),
-      "limen could not confirm devnet: getGenesisHash: the answer is for another request",
-    );
+  it("compares the id as written, distinguishing another numeric value from the same value written differently", async () => {
+    for (const other of [
+      (id: number) => `${id}.0000000000000001`,
+      (id: number) => `${id + 1}`,
+      (id: number) => `-${id}`,
+    ]) {
+      assert.equal(
+        await reasonFor(
+          (id) => `{"jsonrpc":"2.0","id":${other(id)},"result":${HASH}}`,
+        ),
+        "limen could not confirm devnet: getGenesisHash: the answer is for another request",
+      );
+    }
+    for (const equivalent of [
+      (id: number) => `${id}e0`,
+      (id: number) => `${id}E+0`,
+      (id: number) => `${id}.0`,
+      (id: number) => `${id}.00e0`,
+      (id: number) => `${id}0e-1`,
+    ]) {
+      assert.equal(
+        await reasonFor(
+          (id) => `{"jsonrpc":"2.0","id":${equivalent(id)},"result":${HASH}}`,
+        ),
+        "limen could not confirm devnet: getGenesisHash: the id was not written as the request's id",
+      );
+    }
   });
 
   it("says limen could not tell which request the answer is for when id is absent or not a number", async () => {

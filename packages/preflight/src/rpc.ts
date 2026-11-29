@@ -234,6 +234,40 @@ function asFetched(url: string): string {
     : `${authorityOnly[1]}/${authorityOnly[2] ?? ""}`;
 }
 
+function canonicalJsonNumber(raw: string): {
+  readonly negative: boolean;
+  readonly digits: string;
+  readonly scale: bigint;
+} | null {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (match === null) return null;
+  const negative = match[1] === "-";
+  const intPart = match[2];
+  const fracPart = match[3] ?? "";
+  const expPart = match[4] ?? "0";
+  const nonzero = `${intPart}${fracPart}`.replace(/^0+/, "");
+  if (nonzero === "") {
+    return { negative: false, digits: "0", scale: BigInt(0) };
+  }
+  const trimmed = nonzero.replace(/0+$/, "");
+  const trailingZeros = nonzero.length - trimmed.length;
+  const scale =
+    BigInt(expPart) - BigInt(fracPart.length) + BigInt(trailingZeros);
+  return { negative, digits: trimmed, scale };
+}
+
+function sameJsonNumber(a: string, b: string): boolean {
+  const left = canonicalJsonNumber(a);
+  const right = canonicalJsonNumber(b);
+  return (
+    left !== null &&
+    right !== null &&
+    left.negative === right.negative &&
+    left.digits === right.digits &&
+    left.scale === right.scale
+  );
+}
+
 /** One JSON-RPC call; its result, as json.ts read it from the answer's text. */
 async function call(
   endpoint: Required<RpcEndpoint>,
@@ -354,7 +388,12 @@ async function call(
     );
   }
   if (answered.text !== String(id)) {
-    throw new RpcError("shape", `${method}: the answer is for another request`);
+    throw new RpcError(
+      "shape",
+      sameJsonNumber(answered.text, String(id))
+        ? `${method}: the id was not written as the request's id`
+        : `${method}: the answer is for another request`,
+    );
   }
   const error = body.get("error");
   if (error !== undefined) {
